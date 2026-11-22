@@ -60,6 +60,22 @@
 Запуск: `dist\python\python.exe -W ignore _audit\test_phase1.py` (стенд поднимается и
 гасится сам; `config\settings.json` теста восстанавливается в конце).
 
+## Побочная находка 2026-11-22: испорченный PATH в реестре (исправлено)
+
+Пока шли тесты, перестали находиться `powershell`, `git`, `findstr`. Причина не в проекте,
+а в системе: и в `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment\Path`,
+и в `HKCU\Environment\Path` лежал текст `%PATH%;D:\dotnet` (вместо реального списка),
+т.е. какой-то установщик записал нераскрытую переменную.
+
+Восстановление (`_audit\fix_path.py`):
+- старые значения сохранены в `_audit\path-backup-<дата>.txt`;
+- прежний список вытащен из живых процессов (`_audit\read_env.py` читает блок окружения
+  процесса через PEB, `_audit\find_healthy_path.py` ищет процесс с целым PATH);
+- `HKLM\...\Path` = системные каталоги, `HKCU\Environment\Path` = всё остальное
+  (dotnet, git, nodejs, ProxyBridge, hermes, npm). Несуществующие каталоги выброшены;
+- разослано `WM_SETTINGCHANGE` — Explorer сразу подхватил, новые программы видят команды
+  (проверено `_audit\verify_path.py`: powershell, git, nodejs, findstr находятся).
+
 ## Smoke-тест тестового стенда (2026-11-22, пройден)
 
 - старт `BunnySwitch_test\BunnySwitch.exe` с тремя переменными → мост поднялся на `127.0.0.1:8891` (pid 17524);
