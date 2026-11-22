@@ -1,0 +1,9 @@
+phase2: self-healing bridge + ProxyBridge watchdog (K3)
+
+- UpdateStatus: count consecutive bridge ping failures, reset counters on success
+- BridgeRecover: after 2 failures restart bunny_runner, wait up to 30s,
+  max 3 attempts, at most once per 30s, then "manual restart needed" + log
+- ProxyWatchdog: service down -> StartService(), service up but process gone ->
+  StartProxyBridge(), 30s cooldown, 3 attempts, one-time log afterwards
+- tests: _audit/test_phase2.py (A: kill bridge -> back in 9.1s; B: kill
+  ProxyBridge -> back in 12s), build/deploy helpers, README phase 2 notes

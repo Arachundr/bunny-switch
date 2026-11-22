@@ -1,0 +1,18 @@
+phase1: один владелец settings.json (К1)
+
+GUI (BunnySwitch.cs, SaveSettings):
+- перед записью перечитывает settings.json;
+- переносит в свежие данные только свои поля: apps, env_apps, autostart;
+- запись атомарная (.tmp + File.Replace, фолбэк на Move);
+- битый/занятый файл: ошибка в gui.log, файл не перезаписывается.
+
+Мост (bunny_bridge.py, save_settings):
+- слияние только provider/current_server/autoswitch, атомарность сохранена;
+- чтение с повтором при OSError (гонка с GUI);
+- битый JSON -> "save settings skipped: unreadable (...)" в bridge.log;
+- убран дублирующийся destination.shutdown() в pump();
+- build/bunny_bridge.py синхронизирован с dist/bridge/.
+
+Тесты: _audit/test_phase1.py (реальный GUI в тестовом стенде, 19 проверок),
+_audit/test_bridge_save.py (save_settings, 13 проверок). На exe до правки
+test_phase1 падает 5 раз -> тест ловит исходную проблему.

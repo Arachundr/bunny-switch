@@ -274,6 +274,19 @@ namespace BunnySwitch
         private bool exiting;
         private int shownErrors;
 
+        // Самоподъём (К3): мост и ProxyBridge поднимаются сами, но не чаще
+        // 1 раза в 30 с и не более 3 попыток подряд; дальше — ручной перезапуск.
+        private const int HealMaxAttempts = 3;
+        private const int HealCooldownSeconds = 30;
+        private int bridgeFailCount;
+        private int bridgeHealAttempts;
+        private DateTime lastBridgeHealUtc = DateTime.MinValue;
+        private bool bridgeNeedsManual;
+        private int proxyHealAttempts;
+        private DateTime lastProxyHealUtc = DateTime.MinValue;
+        private DateTime lastProxyCheckUtc = DateTime.MinValue;
+        private bool proxyNeedsManual;
+
         public MainForm()
         {
             baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
@@ -1230,26 +1243,163 @@ namespace BunnySwitch
                 try
                 {
                     Dictionary<string, object> data = BridgeStatus();
+                    // Мост жив: сбрасываем счётчики восстановления.
+                    bridgeFailCount = 0;
+                    bridgeHealAttempts = 0;
+                    bridgeNeedsManual = false;
+                    ProxyWatchdog();
                     Ui(delegate { ApplyStatus(data); });
                 }
                 catch (Exception e)
                 {
-                    Ui(delegate
+                    bridgeFailCount++;
+                    if (bridgeFailCount >= 2)
                     {
-                        SetStatus("Мост не отвечает", Color.Firebrick);
-                        SetTrayState(false);
-                        if (shownErrors < 3)
+                        BridgeRecover(e);
+                    }
+                    else
+                    {
+                        Ui(delegate
                         {
-                            Log("Нет связи с мостом: " + e.Message);
-                            shownErrors++;
-                        }
-                    });
+                            SetStatus("Мост не отвечает", Color.Firebrick);
+                            SetTrayState(false);
+                            if (shownErrors < 3)
+                            {
+                                Log("Нет связи с мостом: " + e.Message);
+                                shownErrors++;
+                            }
+                        });
+                    }
                 }
                 finally
                 {
                     statusBusy = false;
                 }
             });
+        }
+
+        /// <summary>
+        /// Самоподъём моста: после двух неудачных опросов подряд перезапускаем
+        /// bunny_runner и ждём до 30 с. Не чаще 1 раза в 30 с, максимум 3 попытки.
+        /// </summary>
+        private void BridgeRecover(Exception reason)
+        {
+            if (exiting)
+                return;
+            if (bridgeHealAttempts >= HealMaxAttempts)
+            {
+                if (!bridgeNeedsManual)
+                {
+                    bridgeNeedsManual = true;
+                    Log("Мост не поднимается после " + HealMaxAttempts
+                        + " попыток — нужен ручной перезапуск (" + reason.Message + ")");
+                }
+                Ui(delegate
+                {
+                    SetStatus("Нужен ручной перезапуск", Color.Firebrick);
+                    SetTrayState(false);
+                });
+                return;
+            }
+            if (lastBridgeHealUtc != DateTime.MinValue
+                && (DateTime.UtcNow - lastBridgeHealUtc).TotalSeconds < HealCooldownSeconds)
+            {
+                Ui(delegate
+                {
+                    SetStatus("Мост не отвечает", Color.Firebrick);
+                    SetTrayState(false);
+                });
+                return;
+            }
+
+            lastBridgeHealUtc = DateTime.UtcNow;
+            bridgeHealAttempts++;
+            Log("Мост не отвечает (" + reason.Message + "). Перезапуск моста "
+                + bridgeHealAttempts + "/" + HealMaxAttempts);
+            Ui(delegate
+            {
+                SetStatus("Перезапуск моста (" + bridgeHealAttempts + "/" + HealMaxAttempts + ")…",
+                    Color.DarkOrange);
+                SetTrayState(false);
+            });
+
+            try
+            {
+                if (bridgeProcess != null && !bridgeProcess.HasExited)
+                {
+                    bridgeProcess.Kill();
+                    bridgeProcess.WaitForExit(2000);
+                }
+            }
+            catch { }
+
+            StartBridge();
+            if (WaitBridge(30))
+            {
+                bridgeFailCount = 0;
+                Log("Мост восстановлен (попытка " + bridgeHealAttempts + "/" + HealMaxAttempts + ")");
+                return;
+            }
+            Log("Мост не поднялся после перезапуска (попытка "
+                + bridgeHealAttempts + "/" + HealMaxAttempts + ")");
+            Ui(delegate
+            {
+                SetStatus("Мост не поднимается (" + bridgeHealAttempts + "/" + HealMaxAttempts + ")",
+                    Color.Firebrick);
+            });
+        }
+
+        /// <summary>
+        /// Присмотр за ProxyBridge: служба не запущена — поднимаем службу;
+        /// служба есть, а процесса нет — запускаем ProxyBridge.exe.
+        /// Проверяем не чаще раза в 10 с, лечим не чаще раза в 30 с и не более 3 раз.
+        /// </summary>
+        private void ProxyWatchdog()
+        {
+            if (noProxyBridge || proxyDir == null || exiting)
+                return;
+            DateTime now = DateTime.UtcNow;
+            if (lastProxyCheckUtc != DateTime.MinValue
+                && (now - lastProxyCheckUtc).TotalSeconds < 10)
+                return;
+            lastProxyCheckUtc = now;
+
+            bool service = ServiceRunning();
+            if (service && ProxyBridgeRunning())
+            {
+                proxyHealAttempts = 0;
+                proxyNeedsManual = false;
+                return;
+            }
+            if (proxyHealAttempts >= HealMaxAttempts)
+            {
+                if (!proxyNeedsManual)
+                {
+                    proxyNeedsManual = true;
+                    Log("ProxyBridge не поднимается после " + HealMaxAttempts
+                        + " попыток — нужен ручной запуск ProxyBridge");
+                }
+                return;
+            }
+            if (lastProxyHealUtc != DateTime.MinValue
+                && (now - lastProxyHealUtc).TotalSeconds < HealCooldownSeconds)
+                return;
+
+            lastProxyHealUtc = now;
+            proxyHealAttempts++;
+            if (!service)
+            {
+                Log("ProxyBridge: служба не запущена — восстановление "
+                    + proxyHealAttempts + "/" + HealMaxAttempts);
+                StartService();
+                service = ServiceRunning();
+            }
+            if (service && !ProxyBridgeRunning())
+            {
+                Log("ProxyBridge: служба есть, процесса нет — восстановление "
+                    + proxyHealAttempts + "/" + HealMaxAttempts);
+                StartProxyBridge();
+            }
         }
 
         private void ApplyStatus(Dictionary<string, object> data)

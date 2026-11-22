@@ -1,0 +1,3 @@
+backup taken 2026-11-22T23:48:05
+[HKLM] %PATH%;D:\dotnet
+[HKCU] %PATH%;D:\dotnet
