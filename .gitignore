@@ -1,0 +1,11 @@
+# build/runtime artifacts
+dist/python/
+dist/ProxyBridge/
+__pycache__/
+*.bak*
+_tmp/
+logs/
+*.exe
+
+# local audit scratch (test copies live outside the repo)
+_audit/test-dist/

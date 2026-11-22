@@ -1,0 +1,902 @@
+"""BunnySwitch bridge 3.0 — локальный HTTP-прокси 127.0.0.1:8888.
+
+Приложения (через ProxyBridge) ходят в этот мост, а мост — в бесплатный
+HTTP-прокси Bunny. Сессия берётся из API (без браузера), при недоступности API —
+из кэша любого Chromium-профиля с расширением Bunny.
+
+Управление по HTTP (тот же порт):
+    GET /bunny-bridge-ping                  -> "OK BunnySwitch bridge v3"
+    GET /bunny-bridge-status                -> JSON со статусом
+    GET /bunny-bridge-servers               -> JSON со списком серверов
+    GET /bunny-bridge-switch?server=KEY     -> переключить сервер
+    GET /bunny-bridge-autoswitch?on=1|0     -> включить/выключить автопереключение
+    GET /bunny-bridge-check                 -> принудительная проверка текущего сервера
+    GET /bunny-bridge-stop                  -> остановить мост
+"""
+
+import base64
+import json
+import os
+import socket
+import ssl
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import bunny_api  # noqa: E402
+import providers  # noqa: E402
+
+VERSION = "BunnySwitch bridge v3"
+BASE = os.path.dirname(HERE)
+CONFIG_DIR = os.path.join(BASE, "config")
+LOGS_DIR = os.path.join(BASE, "logs")
+SETTINGS = os.path.join(CONFIG_DIR, "settings.json")
+INSTALL_ID = os.path.join(CONFIG_DIR, "install_id.txt")
+LOG_FILE = os.path.join(LOGS_DIR, "bridge.log")
+
+PORT = int(os.environ.get("BUNNY_BRIDGE_PORT", "8888"))
+LISTEN = ("127.0.0.1", PORT)
+RETRIES = 2
+RETRY_PAUSE = 0.6
+CONNECT_TIMEOUT = 20
+CHECK_INTERVAL = 25          # секунд между проверками
+CHECK_TIMEOUT = 8
+CHECK_HOST = "www.gstatic.com"
+CHECK_PORT = 443
+FAILS_TO_SWITCH = 2
+
+_lock = threading.Lock()
+_state = {
+    "provider": "bunny",
+    "server": "frankfurt",
+    "failover": list(providers.DEFAULT_FAILOVER),
+    "autoswitch": True,
+    "latency_ms": None,
+    "last_check": 0,
+    "fails": 0,
+    "last_error": "",
+    "started_at": int(time.time()),
+    "stopping": False,
+    "last_activity": 0,
+    "active_conns": 0,
+}
+
+_providers = {}          # name -> provider
+_settings = {}           # последний нормализованный settings.json
+_INSTALL_ID = ""
+
+
+# ---------------------------------------------------------------- utils
+
+def log(message):
+    try:
+        os.makedirs(LOGS_DIR, exist_ok=True)
+        if os.path.isfile(LOG_FILE) and os.path.getsize(LOG_FILE) > 2 * 1024 * 1024:
+            try:
+                os.replace(LOG_FILE, LOG_FILE + ".1")
+            except OSError:
+                pass
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + str(message) + "\n")
+    except OSError:
+        pass
+
+
+def load_settings():
+    global _providers, _settings
+    try:
+        with open(SETTINGS, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    registry, data = providers.build_registry(data, _INSTALL_ID, log)
+    _providers = registry
+    _settings = data
+
+    order = providers.enabled_order(registry, data)
+    active = data.get("provider")
+    if active not in registry or not registry[active].enabled:
+        active = order[0] if order else ""
+    data["provider"] = active
+
+    keys = [key for key, _title in registry[active].servers()] if active else []
+    server = data.get("current_server")
+    if server not in keys:
+        server = keys[0] if keys else ""
+    with _lock:
+        _state["provider"] = active
+        _state["server"] = server
+        _state["failover"] = list(data.get("failover") or providers.DEFAULT_FAILOVER)
+        _state["autoswitch"] = bool(data.get("autoswitch", True))
+    return data
+
+
+def save_settings():
+    data = {}
+    try:
+        with open(SETTINGS, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        log("save settings skipped: unreadable")
+        return
+    if not isinstance(data, dict):
+        log("save settings skipped: unreadable")
+        return
+    with _lock:
+        data["provider"] = _state["provider"]
+        data["current_server"] = _state["server"]
+        data["autoswitch"] = _state["autoswitch"]
+    tmp = SETTINGS + ".tmp"
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SETTINGS)
+    except OSError as e:
+        log(f"save settings failed: {e}")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def current_provider():
+    with _lock:
+        return _state["provider"]
+
+
+def current_server():
+    with _lock:
+        return _state["server"]
+
+
+def settings_snapshot():
+    """Мини-settings для providers.enabled_order()."""
+    with _lock:
+        return {"provider": _state["provider"],
+                "failover": list(_state["failover"])}
+
+
+def get_provider(provider_key=None):
+    key = provider_key or current_provider()
+    provider = _providers.get(key)
+    if provider is None:
+        raise providers.ProviderError(f"provider {key} not available")
+    return provider
+
+
+def get_session(provider_key, server_key, force=False):
+    """Сессия у конкретного провайдера (обёртка над .get)."""
+    return get_provider(provider_key).get(server_key, force=force)
+
+
+def mark_activity(delta):
+    """Учёт реального трафика приложений (health-check сюда не входит)."""
+    with _lock:
+        _state["last_activity"] = time.time()
+        _state["active_conns"] = max(0, _state["active_conns"] + delta)
+
+
+def server_keys(provider_key=None):
+    try:
+        return [key for key, _title in get_provider(provider_key).servers()]
+    except Exception:
+        return []
+
+
+def next_server(key):
+    keys = server_keys()
+    try:
+        index = keys.index(key)
+    except ValueError:
+        return keys[0] if keys else ""
+    return keys[(index + 1) % len(keys)]
+
+
+def _candidate_chain():
+    """Все (provider, server) пары в порядке перебора, начиная со следующей."""
+    order = providers.enabled_order(_providers, settings_snapshot())
+    with _lock:
+        active = _state["provider"]
+        active_server = _state["server"]
+    pairs = []
+    if not order:
+        return pairs
+    try:
+        start = order.index(active)
+    except ValueError:
+        start = 0
+    for step in range(len(order)):
+        name = order[(start + step) % len(order)]
+        keys = server_keys(name)
+        if not keys:
+            continue
+        if step == 0 and active_server in keys:
+            index = keys.index(active_server)
+            rotated = keys[index + 1:] + keys[:index + 1]
+        else:
+            rotated = keys
+        for server in rotated:
+            pairs.append((name, server))
+    return pairs
+
+
+def next_candidate(exclude=None):
+    """Следующий кандидат (provider, server) по цепочке, минуя exclude."""
+    tried = set(exclude or [])
+    for pair in _candidate_chain():
+        if pair not in tried:
+            return pair
+    raise providers.ProviderError("no provider candidates")
+
+
+# ---------------------------------------------------------------- upstream
+
+def connect_upstream(session, target_host, target_port, timeout=20, tunnel=None):
+    """TCP к прокси (HTTP или HTTPS) + CONNECT; авторизация — если она есть.
+
+    tunnel — уже готовый сокет до апстрима (провайдер, до которого напрямую
+    не достучаться). Тогда TCP не открываем, а сразу идём по нему.
+    """
+    host = str(session["host"])
+    upstream = tunnel if tunnel is not None else socket.create_connection(
+        (host, int(session["port"])), timeout=timeout)
+    if str(session.get("scheme") or "http").lower() == "https":
+        # Browsec и подобные отдают TLS-прокси: SSL до самого прокси, не до цели.
+        # Таймаут наследуется от сокета (create_connection), отдельного параметра нет.
+        try:
+            upstream = ssl.create_default_context().wrap_socket(
+                upstream, server_hostname=host)
+        except Exception:
+            try:
+                upstream.close()
+            except Exception:
+                pass
+            raise
+    user = session.get("username") or ""
+    password = session.get("password") or ""
+    head = [f"CONNECT {target_host}:{target_port} HTTP/1.1",
+            f"Host: {target_host}:{target_port}"]
+    if user or password:
+        token = base64.b64encode(f"{user}:{password}".encode()).decode()
+        head.append(f"Proxy-Authorization: Basic {token}")
+    request = ("\r\n".join(head) + "\r\n\r\n").encode()
+    upstream.sendall(request)
+    response = b""
+    while b"\r\n\r\n" not in response:
+        chunk = upstream.recv(4096)
+        if not chunk:
+            break
+        response += chunk
+        if len(response) > 65536:
+            upstream.close()
+            raise RuntimeError("bunny connect: header too large")
+    head = response.split(b"\r\n\r\n", 1)[0].decode("latin1", "ignore")
+    code = 0
+    parts = head.split(" ")
+    if len(parts) >= 2:
+        try:
+            code = int(parts[1])
+        except ValueError:
+            code = 0
+    if code != 200:
+        upstream.close()
+        raise RuntimeError(f"bunny connect: {code}")
+    return upstream
+
+
+VIA_STICKY = 600          # сколько секунд помним, что напрямую до провайдера не достучаться
+_via_sticky = {}          # provider_key -> время, до которого дозвон сразу идёт через носителя
+
+
+_TRANSIENT = (socket.timeout, TimeoutError, ConnectionError, OSError, ssl.SSLError)
+
+
+def _via_carrier(provider_key):
+    """Ключ «носителя» из паспорта; пустая строка — носителя нет или он непригоден."""
+    try:
+        via = str(getattr(get_provider(provider_key), "via", "") or "").strip().lower()
+    except Exception:
+        return ""
+    if not via or via == provider_key:
+        return ""
+    try:
+        carrier_provider = get_provider(via)
+    except Exception:
+        log(f"via {via}: провайдер не найден, дозвон напрямую")
+        return ""
+    if getattr(carrier_provider, "enabled", True) is False:
+        log(f"via {via}: провайдер выключен, дозвон напрямую")
+        return ""
+    return via
+
+
+def dial_upstream(provider_key, session, target_host, target_port, timeout):
+    """Дозвон до прокси провайдера; если напрямую не выходит — через «носителя» (via).
+
+    Нужно там, где узлы провайдера режутся по IP на выходе (Browsec из РФ:
+    TCP SYN уходит в никуда). Носитель обязан быть HTTP-прокси: если он сам
+    TLS, повторная обёртка сокета ломает уже установленный TLS.
+    """
+    via = _via_carrier(provider_key)
+
+    # Провал прямого дозвона запоминаем: иначе каждая новая страница
+    # платит полный таймаут заведомо мёртвой попытки.
+    sticky = bool(via) and _via_sticky.get(provider_key, 0.0) > time.monotonic()
+    direct_error = None
+    if not sticky:
+        # Прямая попытка с коротким лимитом: если узлы режут по IP, ждать
+        # полный таймаут незачем — только первая страница платит эти секунды.
+        direct_timeout = min(timeout, 3.0) if via else timeout
+        try:
+            return connect_upstream(session, target_host, target_port, timeout=direct_timeout)
+        except Exception as direct:
+            direct_error = direct
+            if not via:
+                raise
+            if isinstance(direct, _TRANSIENT):
+                _via_sticky[provider_key] = time.monotonic() + VIA_STICKY
+                log(f"direct {provider_key} unreachable: "
+                    f"{type(direct).__name__}: {direct}; via {via}")
+            else:
+                # Узел ответил (403/407/502 и подобное) — дорога не при чём,
+                # «мёртвым» провайдера не помечаем, но через носителя попробуем.
+                log(f"direct {provider_key} ответил {type(direct).__name__}: "
+                    f"{direct}; via {via} без липкой памяти")
+    else:
+        direct_error = RuntimeError("direct skipped (sticky via)")
+
+    transport = None
+    carrier_up = False
+    carrier_key = None
+    try:
+        carrier_keys = server_keys(via)
+        carrier_key = carrier_keys[0] if carrier_keys else None
+        carrier = get_session(via, carrier_key)
+        if str(carrier.get("scheme") or "http").lower() == "https":
+            raise RuntimeError("носитель должен быть HTTP-прокси")
+        transport = connect_upstream(carrier, str(session["host"]), int(session["port"]),
+                                     timeout=upstream_timeout(via))
+        carrier_up = True
+        return connect_upstream(session, target_host, target_port,
+                                timeout=timeout, tunnel=transport)
+    except Exception as e:
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception:
+                pass
+        if carrier_up:
+            # Носитель был живой, а узел не отдался: сессию носителя в утиль,
+            # липкую память снимаем — в следующий раз снова пробуем напрямую.
+            try:
+                get_provider(via).invalidate(carrier_key)
+            except Exception:
+                pass
+            _via_sticky.pop(provider_key, None)
+        raise RuntimeError(f"via {via}: {type(e).__name__}: {e}") from direct_error
+
+
+def upstream_timeout(provider_key):
+    """Таймаут дозвона до апстрима: у медленных провайдеров свой, меньше общего."""
+    try:
+        value = get_provider(provider_key).connect_timeout
+        if value:
+            return float(value)
+    except Exception:
+        pass
+    return CONNECT_TIMEOUT
+
+
+def check_port(provider_key, target_port):
+    """Порт цели должен быть разрешён паспортом провайдера.
+
+    Отказ по порту — это решение, а не сбой узла: он не инвалидирует
+    сессию, не считается фейлом и не запускает автопереключение.
+    """
+    try:
+        prov = get_provider(provider_key)
+    except Exception:
+        return
+    if not providers.port_allowed(prov, target_port):
+        message = (f"{provider_key}: порт {target_port} не разрешён паспортом "
+                   f"(allow_ports={prov.allow_ports})")
+        log(f"port blocked: provider={provider_key} port={target_port} "
+            f"allow_ports={prov.allow_ports}")
+        raise RuntimeError(message)
+
+
+def open_tunnel(target_host, target_port):
+    """Текущий провайдер/сервер; при провале и автопереключении — кандидаты."""
+    provider = current_provider()
+    check_port(provider, target_port)
+    last = "unknown"
+    server = current_server()
+    for attempt in range(RETRIES):
+        try:
+            session = get_session(provider, server, force=(attempt > 0))
+            return dial_upstream(provider, session, target_host, target_port,
+                                 timeout=upstream_timeout(provider)), server
+        except Exception as e:
+            last = str(e)
+            with _lock:
+                _state["last_error"] = last
+            log(f"upstream {provider}:{server} failed: {type(e).__name__}: {e}")
+            if attempt == 0:
+                try:
+                    get_provider(provider).invalidate()
+                except Exception:
+                    pass
+            time.sleep(RETRY_PAUSE)
+
+    with _lock:
+        auto = _state["autoswitch"]
+    if auto:
+        tried = [(provider, server)]
+        for _step in range(3):
+            try:
+                cand = next_candidate(tried)
+            except Exception as e:
+                last = f"{last}; no candidates: {e}"
+                break
+            tried.append(cand)
+            try:
+                session = get_session(cand[0], cand[1], force=True)
+                upstream = dial_upstream(cand[0], session, target_host, target_port,
+                                         timeout=upstream_timeout(cand[0]))
+                switch_target(cand[0], cand[1], reason="auto after failure")
+                return upstream, cand[1]
+            except Exception as e:
+                last = f"{last}; fallback {cand[0]}:{cand[1]}: {e}"
+                log(f"fallback {cand[0]}:{cand[1]} failed: {e}")
+                try:
+                    get_provider(cand[0]).invalidate()
+                except Exception:
+                    pass
+    raise RuntimeError(last)
+
+
+def probe_server(server, timeout=CHECK_TIMEOUT, force=False, provider_key=None):
+    """Проверка сервера: CONNECT к gstatic. Возвращает (ok, latency_ms, error)."""
+    started = time.time()
+    try:
+        session = get_session(provider_key or current_provider(), server, force=force)
+        upstream = dial_upstream(provider_key or current_provider(), session,
+                                 CHECK_HOST, CHECK_PORT, timeout=timeout)
+        upstream.close()
+        return True, int((time.time() - started) * 1000), ""
+    except Exception as e:
+        return False, None, f"{type(e).__name__}: {e}"
+
+
+def check_current():
+    provider = current_provider()
+    server = current_server()
+    ok, latency, error = probe_server(server, force=False, provider_key=provider)
+    if not ok:
+        # возможно, сессия протухла — пробуем с новой
+        ok, latency, error = probe_server(server, force=True, provider_key=provider)
+    with _lock:
+        _state["last_check"] = int(time.time())
+        if ok:
+            _state["latency_ms"] = latency
+            _state["fails"] = 0
+            _state["last_error"] = ""
+        else:
+            _state["fails"] += 1
+            _state["last_error"] = error
+            _state["latency_ms"] = None
+        fails = _state["fails"]
+        auto = _state["autoswitch"]
+    if not ok:
+        log(f"health {provider}:{server}: FAIL {error} (fails={fails})")
+        if auto and fails >= FAILS_TO_SWITCH:
+            tried = [(provider, server)]
+            for _step in range(3):
+                try:
+                    cand = next_candidate(tried)
+                except Exception:
+                    break
+                tried.append(cand)
+                ok2, _latency2, error2 = probe_server(
+                    cand[1], provider_key=cand[0], force=True)
+                log(f"health switch {provider}:{server} -> {cand[0]}:{cand[1]}: "
+                    f"{ok2} {error2}")
+                if ok2:
+                    switch_target(cand[0], cand[1], reason="health")
+                    break
+    return ok
+
+
+def switch_server(server, reason=""):
+    """Переключение сервера внутри активного провайдера или по failover."""
+    provider = current_provider()
+    if server in server_keys(provider):
+        return switch_target(provider, server, reason)
+    for name in providers.enabled_order(_providers, settings_snapshot()):
+        if name == provider:
+            continue
+        if server in server_keys(name):
+            return switch_target(name, server, reason)
+    return False
+
+
+def switch_target(provider_key, server_key, reason=""):
+    """Переключение провайдера и сервера."""
+    provider = _providers.get(provider_key)
+    if provider is None or not provider.enabled:
+        return False
+    try:
+        servers = [key for key, _title in provider.servers()]
+    except Exception:
+        servers = []
+    if server_key not in servers:
+        return False
+    with _lock:
+        same = _state["provider"] == provider_key and _state["server"] == server_key
+        _state["provider"] = provider_key
+        _state["server"] = server_key
+        _state["fails"] = 0
+        _state["latency_ms"] = None
+        _state["last_check"] = 0
+        _state["last_error"] = ""
+    try:
+        provider.invalidate()
+    except Exception:
+        pass
+    if same:
+        return True
+    save_settings()
+    log(f"switch to {provider_key}:{server_key} ({reason or 'manual'})")
+    return True
+
+
+def health_loop():
+    while True:
+        with _lock:
+            if _state["stopping"]:
+                return
+        try:
+            check_current()
+        except Exception as e:
+            log(f"health loop error: {type(e).__name__}: {e}")
+        time.sleep(CHECK_INTERVAL)
+
+
+# ---------------------------------------------------------------- http control
+
+def status_payload():
+    with _lock:
+        provider = _state["provider"]
+        server = _state["server"]
+        auto = _state["autoswitch"]
+        latency = _state["latency_ms"]
+        last_check = _state["last_check"]
+        fails = _state["fails"]
+        error = _state["last_error"]
+        started = _state["started_at"]
+        last_activity = _state["last_activity"]
+        active_conns = _state["active_conns"]
+    current = _providers.get(provider)
+    title = current.title if current is not None else provider
+    session = None
+    try:
+        p = _providers.get(provider)
+        if p and hasattr(p, "peek"):
+            session = p.peek(server)
+        else:
+            session = get_session(provider, server)
+    except Exception:
+        pass
+    expires_in = None
+    source = None
+    host = None
+    port = None
+    if session:
+        expires_in = max(0, int((session["expires_at"] - time.time() * 1000) / 1000))
+        source = session.get("source")
+        host = session["host"]
+        port = session["port"]
+    servers = []
+    server_title = server
+    providers_list = []
+    try:
+        servers = [{"key": key, "title": srv_title, "current": key == server}
+                   for key, srv_title in current.servers()]
+        for item in servers:
+            if item["key"] == server:
+                server_title = item["title"]
+    except Exception:
+        servers = []
+    for name, item in _providers.items():
+        try:
+            item_title = item.title
+        except Exception:
+            item_title = name
+        entry = {
+            "key": name,
+            "title": item_title,
+            "current": name == provider,
+            "enabled": bool(getattr(item, "enabled", True)),
+        }
+        try:
+            item_passport = providers.passport(item)
+        except Exception:
+            item_passport = {}
+        for field in ("scheme", "allow_ports", "limits", "source", "auth", "rotate", "via"):
+            if field in item_passport:
+                entry[field] = item_passport[field]
+        providers_list.append(entry)
+    return {
+        "ok": True,
+        "version": VERSION,
+        "provider": provider,
+        "provider_title": title,
+        "server": server,
+        "server_title": server_title,
+        "host": host,
+        "port": port,
+        "expires_in": expires_in,
+        "source": source,
+        "latency_ms": latency,
+        "last_check": last_check,
+        "fails": fails,
+        "autoswitch": auto,
+        "last_error": error,
+        "uptime": int(time.time()) - started,
+        "activity_age": int(time.time() - last_activity) if last_activity else -1,
+        "active_conns": active_conns,
+        "servers": servers,
+        "providers": providers_list,
+    }
+
+
+def respond_json(client, data, code="200 OK"):
+    body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    head = (f"HTTP/1.1 {code}\r\nContent-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode()
+    client.sendall(head + body)
+
+
+def respond_text(client, text, code="200 OK"):
+    body = text.encode("utf-8")
+    head = (f"HTTP/1.1 {code}\r\nContent-Type: text/plain; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode()
+    client.sendall(head + body)
+
+
+def handle_control(client, line):
+    """Обрабатывает служебные пути. Возвращает True, если запрос обслужен."""
+    path = line.split(" ")[1] if len(line.split(" ")) > 1 else ""
+    if not path.startswith("/bunny-bridge"):
+        return False
+
+    if path.startswith("/bunny-bridge-ping"):
+        respond_text(client, f"OK {VERSION}")
+        return True
+
+    if path.startswith("/bunny-bridge-status"):
+        respond_json(client, status_payload())
+        return True
+
+    if path.startswith("/bunny-bridge-servers"):
+        provider = current_provider()
+        with _lock:
+            current = _state["server"]
+        items = []
+        try:
+            items = [{"key": key, "title": title, "current": key == current}
+                     for key, title in get_provider(provider).servers()]
+        except Exception:
+            items = []
+        providers_list = []
+        for name, item in _providers.items():
+            providers_list.append({
+                "key": name,
+                "title": getattr(item, "title", name),
+                "current": name == provider,
+                "enabled": bool(getattr(item, "enabled", True)),
+            })
+        respond_json(client, {"provider": provider, "servers": items,
+                              "providers": providers_list})
+        return True
+
+    if path.startswith("/bunny-bridge-switch"):
+        wanted = ""
+        if "?" in path:
+            query = path.split("?", 1)[1]
+            for pair in query.split("&"):
+                if pair.startswith("server="):
+                    wanted = pair.split("=", 1)[1]
+        if ":" in wanted:
+            head, _, tail = wanted.partition(":")
+            ok = switch_target(head, tail, reason="manual")
+        elif wanted in _providers and getattr(_providers[wanted], "enabled", False):
+            keys = server_keys(wanted)
+            ok = bool(keys) and switch_target(wanted, keys[0], reason="manual")
+        else:
+            ok = switch_server(wanted, reason="manual")
+        respond_json(client, {"ok": ok, "provider": current_provider(),
+                              "server": current_server()},
+                     "200 OK" if ok else "400 Bad Request")
+        return True
+
+    if path.startswith("/bunny-bridge-autoswitch"):
+        value = "1"
+        if "?" in path:
+            for pair in path.split("?", 1)[1].split("&"):
+                if pair.startswith("on="):
+                    value = pair.split("=", 1)[1]
+        with _lock:
+            _state["autoswitch"] = value not in ("0", "false", "off")
+        save_settings()
+        log(f"autoswitch={_state['autoswitch']}")
+        respond_json(client, {"ok": True, "autoswitch": _state["autoswitch"]})
+        return True
+
+    if path.startswith("/bunny-bridge-check"):
+        ok = check_current()
+        respond_json(client, {"ok": ok, "status": status_payload()})
+        return True
+
+    if path.startswith("/bunny-bridge-stop"):
+        respond_json(client, {"ok": True, "stopping": True})
+        with _lock:
+            _state["stopping"] = True
+        threading.Thread(target=lambda: (time.sleep(0.3), os._exit(0)), daemon=True).start()
+        return True
+
+    return False
+
+
+# ---------------------------------------------------------------- proxy
+
+def pump(source, destination):
+    try:
+        while True:
+            data = source.recv(65536)
+            if not data:
+                break
+            destination.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            destination.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        try:
+            destination.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def handle_client(client):
+    try:
+        client.settimeout(120)
+        first = client.recv(65536)
+        if not first:
+            return
+        line = first.split(b"\r\n", 1)[0].decode("latin1", "ignore")
+
+        if handle_control(client, line):
+            return
+
+        # Не держим таймаут на время туннеля: длинные стримы LLM могут идти
+        # дольше 120 с без трафика от клиента, и старый таймаут рвал соединение.
+        client.settimeout(None)
+
+        if line.startswith("CONNECT"):
+            target = line.split(" ")[1]
+            host, _, port = target.partition(":")
+            try:
+                port = int(port or 443)
+            except ValueError:
+                port = 443
+            try:
+                upstream, used = open_tunnel(host, port)
+                upstream.settimeout(None)
+            except Exception as e:
+                log(f"CONNECT {host}:{port} FAIL {e}")
+                respond_text(client, f"bridge: {e}", "502 Bad Gateway")
+                return
+            mark_activity(1)
+            try:
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                position = first.find(b"\r\n\r\n") + 4
+                if len(first) > position:
+                    upstream.sendall(first[position:])
+                t1 = threading.Thread(target=pump, args=(client, upstream), daemon=True)
+                t2 = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+                t1.start()
+                t2.start()
+                t1.join()
+                t2.join()
+            finally:
+                mark_activity(-1)
+            return
+
+        # обычный HTTP-запрос (без CONNECT)
+        head, _, body = first.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        try:
+            method, url, version = line.split(" ", 2)
+        except ValueError:
+            respond_text(client, "bridge: bad request", "400 Bad Request")
+            return
+        import re
+        match = re.match(r"https?://([^/:]+)(?::(\d+))?", url)
+        if not match:
+            respond_text(client, "bridge: bad request", "400 Bad Request")
+            return
+        host = match.group(1)
+        port = int(match.group(2) or 80)
+        try:
+            upstream, _used = open_tunnel(host, port)
+            upstream.settimeout(None)
+        except Exception as e:
+            log(f"HTTP {host}:{port} FAIL {e}")
+            respond_text(client, f"bridge: {e}", "502 Bad Gateway")
+            return
+        kept = [l for l in lines[1:] if not l.lower().startswith(
+            (b"proxy-authorization", b"proxy-connection"))]
+        forwarded = b"\r\n".join([lines[0]] + kept) + b"\r\nConnection: close\r\n\r\n"
+        upstream.sendall(forwarded + body)
+        pump(upstream, client)
+    except Exception as e:
+        log(f"client error: {type(e).__name__}: {e}")
+    finally:
+        try:
+            client.close()
+        except OSError:
+            pass
+
+
+def is_our_bridge(timeout=1.5):
+    try:
+        s = socket.create_connection(LISTEN, timeout=timeout)
+        s.sendall(b"GET http://bridge/bunny-bridge-ping HTTP/1.0\r\n\r\n")
+        data = s.recv(512)
+        s.close()
+        return b"OK " + VERSION.encode() in data
+    except OSError:
+        return False
+
+
+def main():
+    global _INSTALL_ID
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    os.makedirs(LOGS_DIR, exist_ok=True)
+    _INSTALL_ID = bunny_api.get_install_id(INSTALL_ID)
+    load_settings()
+
+    if is_our_bridge():
+        print("bridge already running")
+        return 0
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        server.bind(LISTEN)
+    except OSError as e:
+        print(f"cannot bind {LISTEN[0]}:{LISTEN[1]}: {e}")
+        log(f"bind failed: {e}")
+        return 1
+    server.listen(64)
+    log(f"LISTEN {LISTEN[0]}:{LISTEN[1]} {VERSION} pid={os.getpid()} "
+        f"provider={current_provider()} server={current_server()} "
+        f"install_id={_INSTALL_ID}")
+
+    threading.Thread(target=health_loop, daemon=True).start()
+
+    while True:
+        client, _addr = server.accept()
+        threading.Thread(target=handle_client, args=(client,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
