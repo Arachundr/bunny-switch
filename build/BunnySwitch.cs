@@ -596,17 +596,70 @@ namespace BunnySwitch
 
         private void SaveSettings()
         {
+            // GUI владеет только apps / env_apps / autostart. Остальное (provider,
+            // current_server, autoswitch, failover, providers) может менять мост,
+            // поэтому перед записью перечитываем файл и поверх свежих данных
+            // кладём только свои поля. Иначе старый снимок затирал выбор моста.
             try
             {
                 Directory.CreateDirectory(configDir);
-                settings["apps"] = apps.ToArray();
+                JavaScriptSerializer serializer = new JavaScriptSerializer();
+
+                Dictionary<string, object> fresh = null;
+                if (File.Exists(settingsPath))
+                {
+                    try
+                    {
+                        fresh = serializer.Deserialize<Dictionary<string, object>>(
+                            File.ReadAllText(settingsPath, Encoding.UTF8));
+                    }
+                    catch (Exception readError)
+                    {
+                        // Битый/занятый файл: не затираем его, иначе потеряем настройки.
+                        Log("Настройки не сохранены: не удалось перечитать " + settingsPath
+                            + " (" + readError.Message + ")");
+                        return;
+                    }
+                }
+
+                Dictionary<string, object> target = fresh ?? new Dictionary<string, object>(settings);
+                target["apps"] = apps.ToArray();
                 List<object> envRaw = new List<object>();
                 foreach (EnvApp app in envApps)
                     envRaw.Add(app.ToSettings());
-                settings["env_apps"] = envRaw.ToArray();
-                settings["autostart"] = chkStartup.Checked;
-                JavaScriptSerializer serializer = new JavaScriptSerializer();
-                File.WriteAllText(settingsPath, serializer.Serialize(settings), new UTF8Encoding(false));
+                target["env_apps"] = envRaw.ToArray();
+                target["autostart"] = chkStartup.Checked;
+
+                string tmp = settingsPath + ".tmp";
+                try
+                {
+                    File.WriteAllText(tmp, serializer.Serialize(target), new UTF8Encoding(false));
+                    if (File.Exists(settingsPath))
+                    {
+                        try
+                        {
+                            File.Replace(tmp, settingsPath, null);
+                        }
+                        catch (Exception)
+                        {
+                            // Не все ФС поддерживают Replace — замена через Move.
+                            File.Delete(settingsPath);
+                            File.Move(tmp, settingsPath);
+                        }
+                    }
+                    else
+                    {
+                        File.Move(tmp, settingsPath);
+                    }
+                }
+                catch (Exception writeError)
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); }
+                    catch (Exception) { }
+                    throw new IOException(writeError.Message, writeError);
+                }
+
+                settings = target;
             }
             catch (Exception e)
             {

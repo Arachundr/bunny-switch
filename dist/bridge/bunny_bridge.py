@@ -116,16 +116,39 @@ def load_settings():
     return data
 
 
+def _read_settings_for_save(attempts=6):
+    """Читает settings.json для слияния.
+
+    GUI может в этот момент переписывать файл (tmp + replace), тогда open()
+    кратковременно падает с OSError — повторяем. Битый JSON не лечится
+    повтором, поэтому ValueError сразу возвращается наружу.
+    """
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            with open(SETTINGS, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except ValueError as e:
+            last_error = e
+            break
+        except OSError as e:
+            last_error = e
+            time.sleep(0.05 * (attempt + 1))
+    return last_error
+
+
 def save_settings():
-    data = {}
-    try:
-        with open(SETTINGS, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        log("save settings skipped: unreadable")
+    """Сохраняет provider/current_server/autoswitch поверх свежего settings.json.
+
+    Мост владеет только этими тремя полями; apps/env_apps/autostart пишет GUI,
+    поэтому файл перечитывается прямо перед записью и чужие поля сохраняются.
+    """
+    data = _read_settings_for_save()
+    if isinstance(data, Exception):
+        log(f"save settings skipped: unreadable ({data})")
         return
     if not isinstance(data, dict):
-        log("save settings skipped: unreadable")
+        log("save settings skipped: unreadable (not a dict)")
         return
     with _lock:
         data["provider"] = _state["provider"]
@@ -766,10 +789,6 @@ def pump(source, destination):
     except OSError:
         pass
     finally:
-        try:
-            destination.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
         try:
             destination.shutdown(socket.SHUT_WR)
         except OSError:

@@ -26,6 +26,40 @@
 - `settings.json → autostart` читается/пишется в UI, но нигде не применяется (автозапуск не создаётся).
 - `BUNNY_NO_ELEVATE` проверяется только в `Main` (перезапуск с правами), сам `.exe` всё равно стартует с IL=High.
 
+## Фаза 1 — один владелец settings.json (К1), выполнено 2026-11-22
+
+Проблема: GUI писал весь старый снимок настроек и затирал `provider` / `current_server` /
+`autoswitch`, которые успевал поменять мост.
+
+Что сделано:
+
+| Файл | Изменение |
+|---|---|
+| `build\BunnySwitch.cs` → `SaveSettings()` | перед записью перечитывает `settings.json`; переносит туда только свои поля (`apps`, `env_apps`, `autostart`); запись атомарная (`.tmp` + `File.Replace`, фолбэк — `Move`); при битом/занятом файле пишет ошибку в `gui.log` и **не** перезаписывает файл |
+| `dist\bridge\bunny_bridge.py` → `save_settings()` | то же слияние (только `provider`/`current_server`/`autoswitch`), атомарность сохранена, чтение с повтором при `OSError` (гонка с GUI), битый JSON → `save settings skipped: unreadable (...)` в `bridge.log` |
+| попутно | убран дублирующийся `destination.shutdown()` в `pump()` |
+
+`build\bunny_bridge.py` синхронизирован с `dist\bridge\bunny_bridge.py` (в build лежала
+старая версия без правок таймаутов из прошлой сессии; теперь оба файла одинаковы).
+
+Сборка exe (как в PORTABLE-README): `csc /target:winexe /out:..\dist\BunnySwitch.new.exe ...`
+Готовый exe лежит как `dist\BunnySwitch.new.exe` — живой `dist\BunnySwitch.exe` занят
+запущенным процессом, замена произойдёт при следующем перезапуске GUI.
+
+### Тесты фазы 1 (все зелёные)
+
+| Скрипт | Что проверяет | Результат |
+|---|---|---|
+| `_audit\test_phase1.py` | реальный GUI в тестовом стенде: клик по чекбоксу «Запускать при входе» после того, как «мост» поменял `provider`/`current_server`/`autoswitch`; сохранение `apps`; ответ моста на `/bunny-bridge-autoswitch` не затирает поля GUI; битый JSON не перезаписывается и пишется в лог | 19/19 |
+| `_audit\test_bridge_save.py` | `save_settings()` моста: слияние полей, битый JSON (быстро, без повторов, файл цел), повтор чтения при временной блокировке файла (CreateFile с share=0 на 250 мс) | 13/13 |
+
+Проверка на «старом» exe (до фазы 1) тем же `test_phase1.py`: 5 проверок падают
+(`provider`, `current_server`, `autoswitch` откатываются, битый JSON затирается) —
+то есть тест действительно ловит исходную проблему.
+
+Запуск: `dist\python\python.exe -W ignore _audit\test_phase1.py` (стенд поднимается и
+гасится сам; `config\settings.json` теста восстанавливается в конце).
+
 ## Smoke-тест тестового стенда (2026-11-22, пройден)
 
 - старт `BunnySwitch_test\BunnySwitch.exe` с тремя переменными → мост поднялся на `127.0.0.1:8891` (pid 17524);
