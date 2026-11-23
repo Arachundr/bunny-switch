@@ -337,6 +337,54 @@
 Откат: `git checkout HEAD -- build/BunnySwitch.cs`, удалить `dist\BunnySwitch.exe.config`
 и `BunnySwitch_test\BunnySwitch.exe.config`, пересобрать exe.
 
+## Фаза 9 — минимальные автотесты (M), выполнено 2026-11-23
+
+Папка `tests\`, только стандартная библиотека, запуск:
+
+```
+dist\python\python.exe -m unittest discover -s tests -v
+или  tests\run-tests.cmd
+```
+
+Тесты работают во временных папках, настоящий `config\settings.json` не
+читают — реальные учётные данные не используются. Импортируют исходники из
+`build\` (единый источник).
+
+| Файл | Проверяет | Тестов |
+|---|---|---|
+| `tests\test_providers.py` | `_parse_uri` (`login:pass@host:port`, без пароля, битые формы), `port_allowed` (None/int/list/мусор), `passport` (поля без секретов, переопределения, битые значения), `build_registry`/`enabled_order` | 15 |
+| `tests\test_settings.py` | слияние `save_settings` (свои 3 поля меняются, `apps/env_apps/autostart/close_action` целы), атомарная запись (нет `.tmp`), битый JSON не перезаписывается, отсутствующий файл не создаётся | 4 |
+| `tests\test_control.py` | `/bunny-bridge-ping`, `/status`, `/servers`, `/switch` на реальном TCP-порту 127.0.0.1 (свободный), переключение сервера и провайдера, неизвестный сервер → 400, состояние пишется в `settings.json` | 6 |
+| `tests\test_env.py` | запускалка `.cmd` в формате `WriteEnvLauncher` (UTF-8 без BOM, `chcp.com 65001`) реально выполняет цель в кириллическом пути; исходник C# всё ещё пишет `new UTF8Encoding(false)` | 2 |
+
+Итог: **30 тестов, все зелёные** (`Ran 30 tests … OK`).
+
+Попутная правка: в `_URI_RE` (`build\providers.py`, `dist\bridge\providers.py`)
+хост больше не принимает `@` — строка вида `user@host:80` теперь отвергается
+как битая, а не превращается в хост `user@host`.
+
+Чек-лист C# (GUI) — `tests\CHECKLIST-CS.md`: старт, переключение сервера и
+провайдера, добавление/удаление программ, выход, автозапуск, крестик, DPI.
+
+## Фаза 10 — приёмка (S), выполнено 2026-11-23
+
+Автоматическая часть — `_audit\accept_phase10.py`; полный разбор пунктов и
+ручные шаги — `_audit\ACCEPTANCE-phase10.md`.
+
+Что делает скрипт: собирает exe по README (`_audit\build_exe.py`), копирует
+`dist` в чистую папку (без `config\settings.json` и логов), запускает GUI на
+свободном порту с `BUNNY_NO_PROXYBRIDGE=1`, ждёт `ping v3`, переключает
+сервер через мост, ждёт штатный выход по `BUNNY_TEST_EXIT_MS`, проверяет
+закрытие порта, неизменность системного прокси и живучесть чужих процессов.
+
+Результат прогона — **ALL OK**: сборка exit 0, старт за 5.3 с, переключение
+сохранилось и пережило запись GUI при выходе, порт закрыт, прокси
+`ProxyEnable=0` не менялся, чужие `BunnySwitch/ProxyBridge/ProxyBridgeSvc/
+bunny_runner` живы.
+
+Остальные пункты подтверждены тестами прошлых фаз (`test_phase1/2/3/5_live`),
+30-минутный прогон и визуальная оценка 100%/150% — за человеком.
+
 ## Smoke-тест тестового стенда (2026-11-22, пройден)
 
 - старт `BunnySwitch_test\BunnySwitch.exe` с тремя переменными → мост поднялся на `127.0.0.1:8891` (pid 17524);

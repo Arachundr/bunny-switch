@@ -50,7 +50,7 @@ JSON_TTL_DEFAULT = 180
 
 _SSL = ssl.create_default_context()
 _URI_RE = re.compile(r"^(?:(?P<user>[^:@/\s]+):(?P<pwd>[^@/\s]*)@)?"
-                     r"(?P<host>[^:/\s]+):(?P<port>\d+)$")
+                     r"(?P<host>[^:@/\s]+):(?P<port>\d+)$")
 
 
 class ProviderError(Exception):
