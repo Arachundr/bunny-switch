@@ -40,6 +40,7 @@ USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
 SESSION_TTL_DEFAULT_MS = 30 * 60 * 1000
 REFRESH_SKEW_MS = 90 * 1000  # обновлять за 90 секунд до истечения
+RATE_LIMIT_PAUSE_SEC = 60.0  # пауза к API после ответа 429
 
 # Сертификат bal.clause.su проверяем по-настоящему: подмена ответа API означает
 # утечку логина/пароля прокси посторонним.
@@ -48,6 +49,12 @@ _SSL = ssl.create_default_context()
 
 class SessionError(Exception):
     """Не удалось получить сессию ни через API, ни из браузера."""
+
+
+def _is_rate_limited(error):
+    """Похоже ли на ограничение частоты (HTTP 429 / too many requests)."""
+    text = str(error).lower()
+    return "http 429" in text or "too many request" in text
 
 
 # ---------------------------------------------------------------- install id
@@ -266,10 +273,18 @@ class SessionManager:
         self._lock = threading.Lock()
         self._cache = {}          # server_key -> session
         self._last_error = ""
+        self._paused_until = 0.0  # до этого времени API не дёргаем (был 429)
 
     @property
     def last_error(self):
         return self._last_error
+
+    @property
+    def paused_for(self):
+        """Сколько секунд ещё действует пауза после 429 (0 — паузы нет)."""
+        with self._lock:
+            left = self._paused_until - time.time()
+        return max(0, int(round(left)))
 
     def invalidate(self, server_key=None):
         with self._lock:
@@ -282,22 +297,43 @@ class SessionManager:
         return bool(session) and session["expires_at"] - REFRESH_SKEW_MS > int(time.time() * 1000)
 
     def get(self, server_key, force=False):
-        """Возвращает сессию. force=True — игнорировать кэш."""
+        """Возвращает сессию. force=True — игнорировать кэш, но не паузу после 429.
+
+        После ответа 429 API молчит RATE_LIMIT_PAUSE_SEC секунд: в это время
+        отдаём закэшированную сессию (даже подстаревшую), а не долбим сервер.
+        """
+        now = time.time()
         with self._lock:
             cached = self._cache.get(server_key)
+            pause_left = self._paused_until - now
+        if pause_left > 0 and cached:
+            self._log(f"api paused {int(pause_left)}s after 429: "
+                      f"cached session for {server_key}")
+            return cached
         if cached and not force and self._fresh(cached):
             return cached
 
-        # 1. API
-        try:
-            session = request_session(server_key, self.install_id)
-            with self._lock:
-                self._cache[server_key] = session
-            self._last_error = ""
-            return session
-        except SessionError as e:
-            self._last_error = str(e)
-            self._log(f"api session failed for {server_key}: {e}")
+        if pause_left > 0:
+            # Пауза, а кэша нет: API нельзя, остаётся браузерный резерв.
+            self._last_error = f"api paused {int(pause_left)}s after 429"
+            self._log(f"{self._last_error} for {server_key}")
+        else:
+            # 1. API
+            try:
+                session = request_session(server_key, self.install_id)
+                with self._lock:
+                    self._cache[server_key] = session
+                    self._paused_until = 0.0
+                self._last_error = ""
+                return session
+            except SessionError as e:
+                self._last_error = str(e)
+                self._log(f"api session failed for {server_key}: {e}")
+                if _is_rate_limited(e):
+                    with self._lock:
+                        self._paused_until = time.time() + RATE_LIMIT_PAUSE_SEC
+                    self._log(f"api 429: пауза {int(RATE_LIMIT_PAUSE_SEC)} с "
+                              f"перед следующим запросом сессии")
 
         # 2. Fallback: кэш браузера (только если резерв разрешён в настройках)
         if not self.allow_browser_cache:

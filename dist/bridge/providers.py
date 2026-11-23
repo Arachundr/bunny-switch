@@ -289,6 +289,10 @@ class BunnyProvider(Provider):
             raise ProviderError(str(e))
 
     def invalidate(self, key=None):
+        # Во время паузы после 429 закэшированная сессия ещё рабочая:
+        # не выбрасываем её, иначе пауза останется без резерва.
+        if self._manager.paused_for:
+            return
         self._manager.invalidate(key)
 
     def peek(self, key=None):

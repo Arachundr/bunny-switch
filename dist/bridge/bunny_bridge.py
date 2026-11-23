@@ -47,6 +47,7 @@ CHECK_TIMEOUT = 8
 CHECK_HOST = "www.gstatic.com"
 CHECK_PORT = 443
 FAILS_TO_SWITCH = 2
+LOG_THROTTLE_SEC = 30        # не чаще одной строки на ключ за этот интервал
 
 _lock = threading.Lock()
 _state = {
@@ -67,6 +68,7 @@ _state = {
 _providers = {}          # name -> provider
 _settings = {}           # последний нормализованный settings.json
 _INSTALL_ID = ""
+_LOG_THROTTLE = {}       # ключ -> (время последней записи, сколько повторов скрыто)
 
 
 # ---------------------------------------------------------------- utils
@@ -83,6 +85,30 @@ def log(message):
             f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + str(message) + "\n")
     except OSError:
         pass
+
+
+def log_throttled(key, message):
+    """Пишет не чаще раза в LOG_THROTTLE_SEC на ключ и считает подавленные повторы.
+
+    Нужно для повторяющихся отказов (например, «провайдер не умеет порт 80»):
+    в лог попадает первая строка и затем — та же строка с числом скрытых копий,
+    а не тысячи одинаковых строк подряд.
+    """
+    now = time.time()
+    with _lock:
+        if len(_LOG_THROTTLE) > 200:
+            for stale in [k for k, (ts, _n) in _LOG_THROTTLE.items()
+                          if now - ts > 3600]:
+                _LOG_THROTTLE.pop(stale, None)
+        last, skipped = _LOG_THROTTLE.get(key, (0.0, 0))
+        if last and now - last < LOG_THROTTLE_SEC:
+            _LOG_THROTTLE[key] = (last, skipped + 1)
+            return False
+        _LOG_THROTTLE[key] = (now, 0)
+    if skipped:
+        message = f"{message} (повторов подавлено: {skipped})"
+    log(message)
+    return True
 
 
 def load_settings():
@@ -416,58 +442,96 @@ def upstream_timeout(provider_key):
     return CONNECT_TIMEOUT
 
 
-def check_port(provider_key, target_port):
-    """Порт цели должен быть разрешён паспортом провайдера.
+def port_error(provider_key, target_port):
+    """Отказ по порту как текст (None — порт разрешён). Лог с подавлением повторов.
 
-    Отказ по порту — это решение, а не сбой узла: он не инвалидирует
-    сессию, не считается фейлом и не запускает автопереключение.
+    Отказ по порту — это решение паспорта, а не сбой узла: сессию не
+    инвалидирует и фейлом не считается.
     """
     try:
         prov = get_provider(provider_key)
     except Exception:
-        return
-    if not providers.port_allowed(prov, target_port):
-        message = (f"{provider_key}: порт {target_port} не разрешён паспортом "
-                   f"(allow_ports={prov.allow_ports})")
-        log(f"port blocked: provider={provider_key} port={target_port} "
-            f"allow_ports={prov.allow_ports}")
+        return None
+    if providers.port_allowed(prov, target_port):
+        return None
+    log_throttled(
+        ("port", provider_key, target_port),
+        f"port blocked: provider={provider_key} port={target_port} "
+        f"allow_ports={prov.allow_ports}")
+    return (f"{provider_key}: порт {target_port} не разрешён паспортом "
+            f"(allow_ports={prov.allow_ports})")
+
+
+def check_port(provider_key, target_port):
+    """Строгая проверка порта для мест, где нужен именно отказ (бросает)."""
+    message = port_error(provider_key, target_port)
+    if message:
         raise RuntimeError(message)
 
 
-def open_tunnel(target_host, target_port):
-    """Текущий провайдер/сервер; при провале и автопереключении — кандидаты."""
-    provider = current_provider()
-    check_port(provider, target_port)
-    last = "unknown"
-    server = current_server()
-    for attempt in range(RETRIES):
+def _next_usable_candidate(tried, target_port):
+    """Следующий кандидат (provider, server), чей паспорт разрешает порт.
+
+    Возвращает (пара | None, [тексты отказов по порту]). Пары, которым порт
+    запрещён, в список tried не попадают как «попробованные», но пропускаются,
+    чтобы не долбить их впустую.
+    """
+    notes = []
+    while True:
         try:
-            session = get_session(provider, server, force=(attempt > 0))
-            return dial_upstream(provider, session, target_host, target_port,
-                                 timeout=upstream_timeout(provider)), server
-        except Exception as e:
-            last = str(e)
-            with _lock:
-                _state["last_error"] = last
-            log(f"upstream {provider}:{server} failed: {type(e).__name__}: {e}")
-            if attempt == 0:
-                try:
-                    get_provider(provider).invalidate()
-                except Exception:
-                    pass
-            time.sleep(RETRY_PAUSE)
+            cand = next_candidate(tried)
+        except Exception:
+            return None, notes
+        tried.append(cand)
+        note = port_error(cand[0], target_port)
+        if note is None:
+            return cand, notes
+        notes.append(note)
+
+
+def open_tunnel(target_host, target_port):
+    """Текущий провайдер/сервер; при провале и автопереключении — кандидаты.
+
+    Порт-политика больше не роняет соединение сразу: если текущий провайдер
+    не умеет этот порт, при включённом автопереключении ищем того, кто умеет,
+    а понятная ошибка выдаётся только когда порт не разрешён ни у кого.
+    """
+    provider = current_provider()
+    server = current_server()
+    port_note = port_error(provider, target_port)
+    current_usable = port_note is None
+    last = port_note or "unknown"
+
+    if current_usable:
+        for attempt in range(RETRIES):
+            try:
+                session = get_session(provider, server, force=(attempt > 0))
+                return dial_upstream(provider, session, target_host, target_port,
+                                     timeout=upstream_timeout(provider)), server
+            except Exception as e:
+                last = str(e)
+                with _lock:
+                    _state["last_error"] = last
+                log(f"upstream {provider}:{server} failed: {type(e).__name__}: {e}")
+                if attempt == 0:
+                    try:
+                        get_provider(provider).invalidate()
+                    except Exception:
+                        pass
+                time.sleep(RETRY_PAUSE)
 
     with _lock:
         auto = _state["autoswitch"]
     if auto:
         tried = [(provider, server)]
+        port_notes = []
+        attempted = False
         for _step in range(3):
-            try:
-                cand = next_candidate(tried)
-            except Exception as e:
-                last = f"{last}; no candidates: {e}"
+            cand, notes = _next_usable_candidate(tried, target_port)
+            port_notes.extend(notes)
+            if cand is None:
                 break
-            tried.append(cand)
+            attempted = True
             try:
                 session = get_session(cand[0], cand[1], force=True)
                 upstream = dial_upstream(cand[0], session, target_host, target_port,
@@ -481,6 +545,10 @@ def open_tunnel(target_host, target_port):
                     get_provider(cand[0]).invalidate()
                 except Exception:
                     pass
+        if not attempted and port_notes:
+            message = ("нет провайдера, разрешающего порт %s: %s"
+                       % (target_port, "; ".join(dict.fromkeys(port_notes))))
+            last = message if last == port_note else f"{last}; {message}"
     raise RuntimeError(last)
 
 
@@ -821,7 +889,8 @@ def handle_client(client):
                 upstream, used = open_tunnel(host, port)
                 upstream.settimeout(None)
             except Exception as e:
-                log(f"CONNECT {host}:{port} FAIL {e}")
+                log_throttled(("connect-fail", port, str(e)[:120]),
+                              f"CONNECT {host}:{port} FAIL {e}")
                 respond_text(client, f"bridge: {e}", "502 Bad Gateway")
                 return
             mark_activity(1)
@@ -859,7 +928,8 @@ def handle_client(client):
             upstream, _used = open_tunnel(host, port)
             upstream.settimeout(None)
         except Exception as e:
-            log(f"HTTP {host}:{port} FAIL {e}")
+            log_throttled(("http-fail", port, str(e)[:120]),
+                          f"HTTP {host}:{port} FAIL {e}")
             respond_text(client, f"bridge: {e}", "502 Bad Gateway")
             return
         kept = [l for l in lines[1:] if not l.lower().startswith(
