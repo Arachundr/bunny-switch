@@ -214,7 +214,53 @@
 Живой мост 8899 продолжает работать на старом коде в памяти — правки подхватятся
 при следующем запуске GUI (или `http://127.0.0.1:8899/bunny-bridge-stop` и повторный старт).
 
-## Побочная находка 2026-11-22: испорченный PATH в реестре (исправлено)
+## Фаза 7 — сборка, поставка, пути (З5, З6, З7), выполнено 2026-11-23
+
+Проблемы:
+- два экземпляра bridge-кода (`build\*.py` и `dist\bridge\*.py`) — рассинхрон
+  мог вернуть обрывы стримов (фикс `settimeout(None)`), непонятно, что править;
+- `selftest.py` брал конфиг по жёсткому пути `D:/Programs/BunnySwitch/dist/...` —
+  в скопированной папке читал чужой конфиг;
+- `WriteEnvLauncher` писал `.cmd` в `ASCIIEncoding` — кириллица в пути
+  превращалась в `?` и запускалка не работала;
+- в `dist` мусор (`*.bak*`, `BunnySwitch.new.exe`, `__pycache__`), устаревший
+  корневой `config\settings.json`; в `_tmp` — скриншоты BMP;
+- у моста был порт по умолчанию 8888 (как у чужого Hermes), в докстроке тоже 8888;
+- версии расходились: GUI `v1.2`, мост `v3`.
+
+Что сделано:
+
+| Файл | Изменение |
+|---|---|
+| `build\bunny_bridge.py` | порт по умолчанию и докстрока → **8899** (совпадает с GUI и докой, не конфликтует с Hermes 8888) |
+| `build\selftest.py` | `_find_default_config()`: ищет `settings.json` рядом со скриптом (`build/../dist/config`, `bridge/../config`), а не по абсолютному `D:/…` |
+| `build\BunnySwitch.cs` → `WriteEnvLauncher` | `.cmd` пишется в **UTF-8 без BOM** (было ASCII); `chcp` и `where` вызываются по абсолютному `%SystemRoot%\System32\…` — запускалка работает даже при испорченном PATH и с кириллицей в пути |
+| `build\BunnySwitch.cs` → `lblVersion` | `v1.2` → **v3** (одна версия с мостом) |
+| `_audit\sync_bridge.py` | новая утилита: копирует `build\*.py` → `dist\bridge\` и проверяет SHA256 (единый источник — `build`) |
+| `dist\README.txt`, `dist\PORTABLE-README.md` | версия v3, один порт 8899 (8888 — чужой Hermes), правило «источник `build\*.py`, разложить `sync_bridge.py`», UTF-8 |
+| чистка | из `dist` удалены `*.bak*`, `BunnySwitch.new.exe`, `bridge\__pycache__`; из `_tmp` — BMP/PNG-скриншоты; удалён неиспользуемый корневой `config\settings.json` (GUI читает `config` рядом с exe, т.е. `dist\config`) |
+
+Сборка exe (по README): `dist\python\python.exe _audit\build_exe.py ..\dist\BunnySwitch.exe`
+→ пересобран `dist\BunnySwitch.exe` из текущего `build\BunnySwitch.cs` (живой GUI был закрыт,
+файл не заблокирован).
+
+### Тесты фазы 7 (`_audit\verify_phase7.py`, все зелёные)
+
+| Проверка | Результат |
+|---|---|
+| `selftest.py` в копии папки `…\Зайчик_копия\` берёт `…\config\settings.json` этой копии, а не `D:/Programs/…` | OK |
+| тот же `build\selftest.py` из repo разрешается в `dist\config\settings.json` | OK |
+| запускалка формата `WriteEnvLauncher` (UTF-8 без BOM, абсолютный `chcp.com`) делает `cd /d` в путь с кириллицей и запускает цель | OK |
+| исходник пишет запускалку через `new UTF8Encoding(false)` | OK |
+| мост без `BUNNY_BRIDGE_PORT` поднимается на **8899**, отвечает `OK BunnySwitch bridge v3`, `/bunny-bridge-stop` гасит | OK |
+
+Запуск: `dist\python\python.exe -W ignore _audit\verify_phase7.py`.
+Проверка сборки: `dist\BunnySwitch.exe` пересобран и содержит метку `v3` (строки `v1.2` нет).
+
+Откат: вернуть `build\*.py` и `build\BunnySwitch.cs` из `git` (коммит фазы 6),
+`_audit\sync_bridge.py` не запускать; удалённые из `dist` файлы взять из
+`D:\Programs\BunnySwitch_backup_20261122`; корневой `config\settings.json` вернуть
+`git checkout -- config/settings.json`.
 
 Пока шли тесты, перестали находиться `powershell`, `git`, `findstr`. Причина не в проекте,
 а в системе: и в `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment\Path`,

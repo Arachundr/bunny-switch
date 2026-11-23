@@ -1,5 +1,7 @@
 BunnySwitch Portable — как запустить на другом компьютере
 ========================================================
+Версия: v3 (интерфейс и мост). Порты: BunnySwitch — 127.0.0.1:8899,
+мост Hermes (другая программа) — 127.0.0.1:8888; их не путать.
 
 Что это: портативная папка. Внутри уже есть всё, что нужно — мост на
 встроенном Python (dist\python), установщик ProxyBridge (dist\ProxyBridge),
@@ -87,6 +89,16 @@ build\                          исходники и app.manifest (для пе�
     /platform:anycpu /optimize+ /out:..\dist\BunnySwitch.exe ^
     /win32manifest:app.manifest /r:System.Web.Extensions.dll BunnySwitch.cs
 Важно: запускать из папки build, иначе csc путает относительные пути.
+
+Единственный источник кода моста — build\*.py
+---------------------------------------------
+Правьте bridge-скрипты только в build\ (bunny_bridge.py, bunny_api.py,
+providers.py, selftest.py). Затем одной командой разложите их в поставку:
+  dist\python\python.exe _audit\sync_bridge.py
+Она копирует build\*.py в dist\bridge\ и печатает SHA256 совпадения (все — OK).
+Не правьте dist\bridge\*.py вручную: при следующей синхронизации правка
+затрётся. Если мост уже запущен, новые правки подхватятся после остановки
+(http://127.0.0.1:8899/bunny-bridge-stop) и нового старта.
 
 Правила перехвата (что генерируется)
 ------------------------------------

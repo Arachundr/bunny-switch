@@ -1,4 +1,4 @@
-"""BunnySwitch bridge 3.0 — локальный HTTP-прокси 127.0.0.1:8888.
+"""BunnySwitch bridge 3.0 — локальный HTTP-прокси 127.0.0.1:8899.
 
 Приложения (через ProxyBridge) ходят в этот мост, а мост — в бесплатный
 HTTP-прокси Bunny. Сессия берётся из API (без браузера), при недоступности API —
@@ -38,7 +38,7 @@ SETTINGS = os.path.join(CONFIG_DIR, "settings.json")
 INSTALL_ID = os.path.join(CONFIG_DIR, "install_id.txt")
 LOG_FILE = os.path.join(LOGS_DIR, "bridge.log")
 
-PORT = int(os.environ.get("BUNNY_BRIDGE_PORT", "8888"))
+PORT = int(os.environ.get("BUNNY_BRIDGE_PORT", "8899"))
 LISTEN = ("127.0.0.1", PORT)
 RETRIES = 2
 RETRY_PAUSE = 0.6

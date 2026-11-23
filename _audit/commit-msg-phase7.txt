@@ -1,0 +1,10 @@
+Фаза 7 (З5, З6, З7): сборка, поставка, пути
+
+- единый источник моста build/*.py -> dist/bridge через _audit/sync_bridge.py
+- selftest.py: конфиг ищется рядом со скриптом, а не по D:/Programs/...
+- WriteEnvLauncher: .cmd в UTF-8 без BOM + абсолютный chcp.com/where.exe
+  (работает с кириллицей в пути и при испорченном PATH)
+- порт моста по умолчанию 8899 (было 8888 = чужой Hermes); версия везде v3
+- чистка dist: *.bak*, BunnySwitch.new.exe, bridge/__pycache__; удалён
+  неиспользуемый корневой config/settings.json
+- документация: один порт (8899), одна версия (v3), правило синхронизации

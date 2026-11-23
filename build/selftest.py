@@ -11,9 +11,10 @@
     3. реальный CONNECT через прокси к хосту health_url:443 (TLS, если схема https);
     4. политика портов: разрешён ли порт 80 (и порт самой сессии).
 
-Путь к конфигу: переменная окружения BUNNY_CONFIG, иначе
-D:/Programs/BunnySwitch/dist/config/settings.json. install_id читается из
-install_id.txt рядом с конфигом. Пароли не печатаются и не логируются.
+Путь к конфигу: переменная окружения BUNNY_CONFIG, иначе settings.json
+неподалёку от скрипта (build/ → dist/config, bridge/ → config). install_id
+читается из install_id.txt рядом с конфигом. Пароли не печатаются и не
+логируются.
 """
 
 import argparse
@@ -32,7 +33,22 @@ if HERE not in sys.path:
 
 import providers  # noqa: E402
 
-DEFAULT_CONFIG = "D:/Programs/BunnySwitch/dist/config/settings.json"
+
+def _find_default_config():
+    """settings.json рядом со скриптом: работает и из repo, и из копии папки.
+
+    build/selftest.py   -> build/../dist/config/settings.json
+    bridge/selftest.py  -> bridge/../config/settings.json
+    """
+    for base in (HERE, os.path.dirname(HERE)):
+        for sub in (("config",), ("dist", "config")):
+            candidate = os.path.join(base, *sub, "settings.json")
+            if os.path.exists(candidate):
+                return candidate
+    return os.path.join(os.path.dirname(HERE), "config", "settings.json")
+
+
+DEFAULT_CONFIG = _find_default_config()
 CONNECT_TIMEOUT = 12.0
 HEALTH_PORT = 443
 
