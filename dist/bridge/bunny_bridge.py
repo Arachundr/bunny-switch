@@ -17,6 +17,7 @@ HTTP-прокси Bunny. Сессия берётся из API (без брауз
 import base64
 import json
 import os
+import re
 import socket
 import ssl
 import sys
@@ -49,7 +50,12 @@ CHECK_PORT = 443
 FAILS_TO_SWITCH = 2
 LOG_THROTTLE_SEC = 30        # не чаще одной строки на ключ за этот интервал
 
+MAX_CONNS = 256              # одновременных клиентских соединений через мост
+TUNNEL_IDLE_SEC = 900        # 15 мин полной тишины в туннеле — считаем мёртвым
+TUNNEL_MAX_SEC = 3600        # потолок жизни туннеля — 60 мин
+
 _lock = threading.Lock()
+_conn_slots = threading.BoundedSemaphore(MAX_CONNS)
 _state = {
     "provider": "bunny",
     "server": "frankfurt",
@@ -847,9 +853,20 @@ def handle_control(client, line):
 
 # ---------------------------------------------------------------- proxy
 
-def pump(source, destination):
+def pump(source, destination, deadline=None):
+    """Перекачивает одно направление туннеля до EOF, сбоя или конца жизни.
+
+    Простой закрывает туннель: на обоих сокетах выставлен таймаут
+    TUNNEL_IDLE_SEC, поэтому recv бросает socket.timeout (это OSError) после
+    15 минут полной тишины. Длинные LLM-стримы при этом не рвутся — токены
+    приходят заметно чаще, а таймаут отсчитывает тишину, а не общее время.
+    deadline — жёсткий потолок TUNNEL_MAX_SEC, проверяется на каждом пакете,
+    чтобы даже вечно болтливое соединение не жило дольше часа.
+    """
     try:
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             data = source.recv(65536)
             if not data:
                 break
@@ -864,6 +881,23 @@ def pump(source, destination):
 
 
 def handle_client(client):
+    if not _conn_slots.acquire(blocking=False):
+        # Потолок одновременных соединений: лишние не обслуживаем и сразу
+        # закрываем, чтобы потоки не росли бесконечно.
+        log_throttled(("conn-limit",),
+                      f"too many connections (limit {MAX_CONNS}), 503")
+        try:
+            client.settimeout(5)
+            respond_text(client, f"bridge: too many connections (limit {MAX_CONNS})",
+                         "503 Service Unavailable")
+        except OSError:
+            pass
+        finally:
+            try:
+                client.close()
+            except OSError:
+                pass
+        return
     try:
         client.settimeout(120)
         first = client.recv(65536)
@@ -899,8 +933,14 @@ def handle_client(client):
                 position = first.find(b"\r\n\r\n") + 4
                 if len(first) > position:
                     upstream.sendall(first[position:])
-                t1 = threading.Thread(target=pump, args=(client, upstream), daemon=True)
-                t2 = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+                # Таймаут простоя и общий потолок жизни — см. pump().
+                client.settimeout(TUNNEL_IDLE_SEC)
+                upstream.settimeout(TUNNEL_IDLE_SEC)
+                deadline = time.monotonic() + TUNNEL_MAX_SEC
+                t1 = threading.Thread(target=pump, args=(client, upstream, deadline),
+                                      daemon=True)
+                t2 = threading.Thread(target=pump, args=(upstream, client, deadline),
+                                      daemon=True)
                 t1.start()
                 t2.start()
                 t1.join()
@@ -917,7 +957,6 @@ def handle_client(client):
         except ValueError:
             respond_text(client, "bridge: bad request", "400 Bad Request")
             return
-        import re
         match = re.match(r"https?://([^/:]+)(?::(\d+))?", url)
         if not match:
             respond_text(client, "bridge: bad request", "400 Bad Request")
@@ -926,17 +965,26 @@ def handle_client(client):
         port = int(match.group(2) or 80)
         try:
             upstream, _used = open_tunnel(host, port)
-            upstream.settimeout(None)
         except Exception as e:
             log_throttled(("http-fail", port, str(e)[:120]),
                           f"HTTP {host}:{port} FAIL {e}")
             respond_text(client, f"bridge: {e}", "502 Bad Gateway")
             return
-        kept = [l for l in lines[1:] if not l.lower().startswith(
-            (b"proxy-authorization", b"proxy-connection"))]
-        forwarded = b"\r\n".join([lines[0]] + kept) + b"\r\nConnection: close\r\n\r\n"
-        upstream.sendall(forwarded + body)
-        pump(upstream, client)
+        try:
+            kept = [l for l in lines[1:] if not l.lower().startswith(
+                (b"proxy-authorization", b"proxy-connection"))]
+            forwarded = b"\r\n".join([lines[0]] + kept) + b"\r\nConnection: close\r\n\r\n"
+            upstream.settimeout(TUNNEL_IDLE_SEC)
+            client.settimeout(TUNNEL_IDLE_SEC)
+            upstream.sendall(forwarded + body)
+            pump(upstream, client, time.monotonic() + TUNNEL_MAX_SEC)
+        finally:
+            # Обычный HTTP-путь тоже обязан закрыть апстрим: иначе сокет
+            # утекает до сборки мусора и держит соединение провайдера.
+            try:
+                upstream.close()
+            except OSError:
+                pass
     except Exception as e:
         log(f"client error: {type(e).__name__}: {e}")
     finally:
@@ -944,6 +992,7 @@ def handle_client(client):
             client.close()
         except OSError:
             pass
+        _conn_slots.release()
 
 
 def is_our_bridge(timeout=1.5):
