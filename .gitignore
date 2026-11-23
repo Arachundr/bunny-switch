@@ -7,5 +7,12 @@ _tmp/
 logs/
 *.exe
 
+# secrets / machine-specific runtime config — never commit
+config/install_id.txt
+dist/config/install_id.txt
+dist/config/settings.json
+_audit/baseline_*/config/
+_backup-*/
+
 # local audit scratch (test copies live outside the repo)
 _audit/test-dist/

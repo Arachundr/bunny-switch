@@ -1,0 +1,41 @@
+{
+  "allow_browser_cache": true,
+  "current_server": "auto",
+  "autoswitch": true,
+  "apps": [
+    "chrome.exe",
+    "msedge.exe",
+    "Telegram.exe"
+  ],
+  "autostart": false,
+  "env_apps": [],
+  "provider": "bunny",
+  "failover": [
+    "bunny",
+    "browsec"
+  ],
+  "providers": {
+    "bunny": {
+      "type": "bunny",
+      "title": "Bunny VPN",
+      "enabled": true
+    },
+    "browsec": {
+      "type": "browsec",
+      "title": "Browsec (Латвия)",
+      "enabled": true,
+      "country": "lv",
+      "session_ttl": 180,
+      "list_ttl": 900,
+      "countries": [
+        "lv"
+      ],
+      "connect_timeout": 8,
+      "allow_ports": [
+        443
+      ]
+    }
+  },
+  "close_action": "tray",
+  "first_run_done": false
+}

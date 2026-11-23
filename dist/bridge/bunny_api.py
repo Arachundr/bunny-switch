@@ -272,6 +272,8 @@ class SessionManager:
         self.allow_browser_cache = bool(allow_browser_cache)
         self._lock = threading.Lock()
         self._cache = {}          # server_key -> session
+        self._key_locks = {}      # server_key -> Lock (single-flight)
+        self._fetch_ts = {}       # server_key -> время последней удачной загрузки
         self._last_error = ""
         self._paused_until = 0.0  # до этого времени API не дёргаем (был 429)
 
@@ -296,12 +298,17 @@ class SessionManager:
     def _fresh(self, session):
         return bool(session) and session["expires_at"] - REFRESH_SKEW_MS > int(time.time() * 1000)
 
-    def get(self, server_key, force=False):
-        """Возвращает сессию. force=True — игнорировать кэш, но не паузу после 429.
+    def _key_lock(self, server_key):
+        """Один замок на ключ сервера: сетевой запрос сессии делает один поток."""
+        with self._lock:
+            lock = self._key_locks.get(server_key)
+            if lock is None:
+                lock = threading.Lock()
+                self._key_locks[server_key] = lock
+            return lock
 
-        После ответа 429 API молчит RATE_LIMIT_PAUSE_SEC секунд: в это время
-        отдаём закэшированную сессию (даже подстаревшую), а не долбим сервер.
-        """
+    def _cached_or_pause(self, server_key, force):
+        """Свежая сессия или кэш во время паузы после 429; иначе None."""
         now = time.time()
         with self._lock:
             cached = self._cache.get(server_key)
@@ -312,6 +319,41 @@ class SessionManager:
             return cached
         if cached and not force and self._fresh(cached):
             return cached
+        return None
+
+    def get(self, server_key, force=False):
+        """Возвращает сессию. force=True — игнорировать кэш, но не паузу после 429.
+
+        После ответа 429 API молчит RATE_LIMIT_PAUSE_SEC секунд: в это время
+        отдаём закэшированную сессию (даже подстаревшую), а не долбим сервер.
+
+        Запросы «single-flight»: если десять потоков одновременно просят одну
+        и ту же сессию, в API идёт один запрос, остальные ждут и берут результат.
+        """
+        cached = self._cached_or_pause(server_key, force)
+        if cached is not None:
+            return cached
+
+        started = time.monotonic()
+        with self._key_lock(server_key):
+            # Пока ждали замок, соседний поток мог уже получить сессию.
+            cached = self._cached_or_pause(server_key, force)
+            if cached is not None:
+                return cached
+            if force:
+                # force не должен превращаться в шторм: если сосед только что
+                # обновил сессию, отдаём её вместо восьмого запроса подряд.
+                with self._lock:
+                    cached = self._cache.get(server_key)
+                    fetched_at = self._fetch_ts.get(server_key, 0.0)
+                if cached and fetched_at >= started:
+                    return cached
+            return self._fetch_session(server_key)
+
+    def _fetch_session(self, server_key):
+        now = time.time()
+        with self._lock:
+            pause_left = self._paused_until - now
 
         if pause_left > 0:
             # Пауза, а кэша нет: API нельзя, остаётся браузерный резерв.
@@ -323,6 +365,7 @@ class SessionManager:
                 session = request_session(server_key, self.install_id)
                 with self._lock:
                     self._cache[server_key] = session
+                    self._fetch_ts[server_key] = time.monotonic()
                     self._paused_until = 0.0
                 self._last_error = ""
                 return session

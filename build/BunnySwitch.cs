@@ -38,23 +38,90 @@ namespace BunnySwitch
                 return;
             }
 
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            // Аварийный выход: во что бы то ни стало вернуть прежние настройки прокси,
-            // чтобы не остаться «без интернета» после падения GUI.
-            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-            Application.ThreadException += delegate { RestoreProxyOnCrash(); };
-            AppDomain.CurrentDomain.UnhandledException += delegate { RestoreProxyOnCrash(); };
-            AppDomain.CurrentDomain.ProcessExit += delegate { RestoreProxyOnCrash(); };
+            bool singleInstance;
+            using (Mutex instanceLock = new Mutex(true, @"Global\BunnySwitch.SingleInstance", out singleInstance))
+            {
+                if (!singleInstance)
+                {
+                    // Второй экземпляр ломает всё сразу: два трея, два watchdog,
+                    // и выход одной копии гасит мост у другой.
+                    ShowExistingWindow();
+                    return;
+                }
+
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                // Аварийный выход: во что бы то ни стало вернуть прежние настройки прокси,
+                // чтобы не остаться «без интернета» после падения GUI.
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e)
+                {
+                    LogCrash(e.Exception == null ? "неизвестная ошибка" : e.Exception.ToString());
+                    RestoreProxyOnCrash();
+                };
+                AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+                {
+                    LogCrash(Convert.ToString(e.ExceptionObject));
+                    RestoreProxyOnCrash();
+                };
+                AppDomain.CurrentDomain.ProcessExit += delegate { RestoreProxyOnCrash(); };
+                try
+                {
+                    Application.Run(new MainForm());
+                }
+                catch (Exception e)
+                {
+                    LogCrash(e.ToString());
+                    RestoreProxyOnCrash();
+                    throw;
+                }
+            }
+        }
+
+        // ------------------------------------------------------------ single instance
+
+        private const string WindowTitle = "BunnySwitch — бесплатный интернет через Bunny VPN";
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindow(string className, string windowName);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        /// <summary>Второй экземпляр не запускается; показываем окно первого.</summary>
+        internal static void ShowExistingWindow()
+        {
             try
             {
-                Application.Run(new MainForm());
+                IntPtr hwnd = FindWindow(null, WindowTitle);
+                if (hwnd != IntPtr.Zero)
+                {
+                    ShowWindow(hwnd, 9 /* SW_RESTORE */);
+                    SetForegroundWindow(hwnd);
+                    return;
+                }
+                MessageBox.Show(
+                    "BunnySwitch уже запущен — его окно свёрнуто в трей (значок у часов).",
+                    "BunnySwitch", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
-            catch
+            catch { }
+        }
+
+        /// <summary>Записывает ошибку GUI в logs\gui.log, даже если формы уже нет.</summary>
+        internal static void LogCrash(string text)
+        {
+            try
             {
-                RestoreProxyOnCrash();
-                throw;
+                string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logs");
+                Directory.CreateDirectory(dir);
+                File.AppendAllText(Path.Combine(dir, "gui.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  ОШИБКА ИНТЕРФЕЙСА: "
+                    + text + "\r\n", Encoding.UTF8);
             }
+            catch { }
         }
 
         internal static void RestoreProxyOnCrash()
@@ -269,6 +336,7 @@ namespace BunnySwitch
 
         // Поведение крестика/трея (Фаза 8): "" — спросить, "tray" — в трей, "exit" — выйти.
         private string closeAction = "";
+        private bool autostartWanted;
         private bool firstRunDone;
         private bool firstRun;
         // Тестовый хук: зафиксировать масштаб интерфейса (например 96 → 100%),
@@ -767,6 +835,7 @@ namespace BunnySwitch
                 updating = true;
                 try { chkStartup.Checked = Convert.ToBoolean(value); }
                 finally { updating = false; }
+                autostartWanted = chkStartup.Checked;
             }
 
             updating = true;
@@ -918,6 +987,8 @@ namespace BunnySwitch
                     + " grpLog=" + grpLog.Width + "x" + grpLog.Height);
 
                 SetStatus("Подготовка…", Color.DimGray);
+
+                VerifyStartupState();
 
                 proxyDir = InstalledProxyDir();
                 if (proxyDir == null && !noProxyBridge)
@@ -1118,14 +1189,14 @@ namespace BunnySwitch
 
         private bool ServiceRunning()
         {
-            return RunHidden("sc.exe", "query ProxyBridgeSvc", 15000).IndexOf("RUNNING", StringComparison.OrdinalIgnoreCase) >= 0;
+            return RunHidden(SystemExe("sc.exe"), "query ProxyBridgeSvc", 15000).IndexOf("RUNNING", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private void StartService()
         {
             if (ServiceRunning())
                 return;
-            RunHidden("sc.exe", "start ProxyBridgeSvc", 30000);
+            RunHidden(SystemExe("sc.exe"), "start ProxyBridgeSvc", 30000);
             for (int i = 0; i < 15; i++)
             {
                 if (ServiceRunning())
@@ -2510,29 +2581,125 @@ namespace BunnySwitch
             });
         }
 
+        /// <summary>Путь к системной утилите. Короткие имена не используем: если
+        /// PATH процесса испорчен, schtasks/sc/cmd тихо не находятся.</summary>
+        private static string SystemExe(string name)
+        {
+            string dir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+            return string.IsNullOrEmpty(dir) ? name : Path.Combine(dir, name);
+        }
+
+        /// <summary>Есть ли реально задача автозапуска (XML отдаёт <Task ...>).</summary>
+        private static bool StartupTaskExists()
+        {
+            string output = RunHidden(SystemExe("schtasks.exe"),
+                "/Query /TN \"" + TaskName + "\" /XML", 15000);
+            return output.IndexOf("<Task", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>Создаёт или удаляет задачу и ПРОВЕРЯЕТ результат.
+        /// Возвращает null при успехе, иначе текст причины.</summary>
+        private static string ApplyStartupTask(bool enabled)
+        {
+            if (!enabled)
+            {
+                RunHidden(SystemExe("schtasks.exe"), "/Delete /TN \"" + TaskName + "\" /F", 20000);
+                return StartupTaskExists() ? "задача автозапуска не удалилась" : null;
+            }
+
+            string exe = Application.ExecutablePath;
+            string quoted = "\"" + exe + "\"";
+            string arguments = "/Create /TN \"" + TaskName + "\" /TR \"" +
+                quoted.Replace("\"", "\\\"") + " --tray\" /SC ONLOGON /RL HIGHEST /F";
+            string output = RunHidden(SystemExe("schtasks.exe"), arguments, 20000);
+            if (StartupTaskExists())
+                return null;
+            string detail = (output ?? "").Trim();
+            if (detail.Length > 300)
+                detail = detail.Substring(0, 300);
+            return string.IsNullOrEmpty(detail) ? "задача не создалась" : detail;
+        }
+
+        /// <summary>Галочка «Запускать при входе» должна соответствовать
+        /// реальной задаче: флаг в настройках сам по себе ничего не запускает.</summary>
+        private void VerifyStartupState()
+        {
+            bool wanted = autostartWanted;
+            bool exists = StartupTaskExists();
+            if (!wanted && !exists)
+                return;
+
+            if (wanted && exists)
+            {
+                Log("Автозапуск: задача на месте");
+                return;
+            }
+
+            if (wanted)
+            {
+                string error = ApplyStartupTask(true);
+                if (error == null)
+                {
+                    Log("Автозапуск: задачи не было — создана заново");
+                }
+                else
+                {
+                    Log("Автозапуск: создать задачу не удалось — " + error);
+                    SetStartupCheck(false);
+                }
+                return;
+            }
+
+            string deleteError = ApplyStartupTask(false);
+            Log(deleteError == null
+                ? "Автозапуск: галочка снята, лишняя задача удалена"
+                : "Автозапуск: задачу удалить не удалось — " + deleteError);
+        }
+
+        private void SetStartupCheck(bool value)
+        {
+            autostartWanted = value;
+            Ui(delegate
+            {
+                updating = true;
+                try { chkStartup.Checked = value; }
+                finally { updating = false; }
+                SaveSettings();
+            });
+        }
+
         private void OnStartupChanged(object sender, EventArgs e)
-        {            if (updating)
+        {
+            if (updating)
                 return;
             bool enabled = chkStartup.Checked;
+            autostartWanted = enabled;
             SaveSettings();
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
-                    string exe = Application.ExecutablePath;
-                    if (enabled)
+                    string error = ApplyStartupTask(enabled);
+                    if (!enabled)
                     {
-                        string quoted = "\"" + exe + "\"";
-                        string arguments = "/Create /TN \"" + TaskName + "\" /TR \"" +
-                            quoted.Replace("\"", "\\\"") + " --tray\" /SC ONLOGON /RL HIGHEST /F";
-                        RunHidden("schtasks.exe", arguments, 20000);
-                        Log("Автозапуск включён");
+                        Log(error == null ? "Автозапуск выключен"
+                            : "Автозапуск выключен, но задача осталась: " + error);
+                        return;
                     }
-                    else
+                    if (error == null)
                     {
-                        RunHidden("schtasks.exe", "/Delete /TN \"" + TaskName + "\" /F", 20000);
-                        Log("Автозапуск выключен");
+                        Log("Автозапуск включён (задача проверена)");
+                        return;
                     }
+                    Log("Автозапуск не включился: " + error);
+                    SetStartupCheck(false);
+                    Ui(delegate
+                    {
+                        MessageBox.Show(this,
+                            "Не удалось включить автозапуск.\n\n" + error
+                            + "\n\nГалочка снята, чтобы не обещать лишнего.",
+                            AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    });
                 }
                 catch (Exception ex)
                 {

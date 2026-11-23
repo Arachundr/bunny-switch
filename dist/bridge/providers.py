@@ -320,6 +320,7 @@ class JsonConfigProvider(Provider):
         self.session_ttl = ttl
         self._log = log or (lambda message: None)
         self._lock = threading.Lock()
+        self._get_lock = threading.Lock()  # single-flight: один сетевой запрос
         self._cache = None          # (expires_ts, session)
         self._cache_key = ""
         self._fail = None
@@ -400,6 +401,17 @@ class JsonConfigProvider(Provider):
         raise ProviderError("json_config has no usable proxy")
 
     def get(self, key=None, force=False):
+        """Single-flight: параллельные потоки получают один сетевой запрос."""
+        cached = self._peek_or_fail(force)
+        if cached is not None:
+            return cached
+        with self._get_lock:
+            cached = self._peek_or_fail(force)
+            if cached is not None:
+                return cached
+            return self._fetch_session(key)
+
+    def _peek_or_fail(self, force):
         now = time.time()
         with self._lock:
             if self._fail and now < self._fail[0]:
@@ -407,7 +419,10 @@ class JsonConfigProvider(Provider):
             cached = self._cache
         if cached and not force and now < cached[0]:
             return dict(cached[1])
+        return None
 
+    def _fetch_session(self, key):
+        now = time.time()
         try:
             parsed = self._parse(self._fetch())
         except Exception as e:
@@ -514,6 +529,7 @@ class BrowsecProvider(Provider):
         self.list_ttl = list_ttl if list_ttl > 0 else 900
         self._log = log or (lambda message: None)
         self._lock = threading.Lock()
+        self._pool_lock = threading.Lock()  # single-flight для списка стран
         self._pool = {}          # country -> [(host, port), ...]
         self._pool_ts = 0.0
         self._pool_error = None  # (until_ts, message)
@@ -547,57 +563,68 @@ class BrowsecProvider(Provider):
             if self._pool_error and now < self._pool_error[0]:
                 raise ProviderError(self._pool_error[1])
 
-        last = "browsec: no api urls"
-        for base in self.urls:
-            url = f"{base}/servers?stdomains=1&cid={urllib.parse.quote(self.cid)}"
-            request = urllib.request.Request(url, headers={
-                "User-Agent": JSON_UA,
-                "Cache-Control": "no-cache, no-store, must-revalidate",
-                "Pragma": "no-cache",
-            })
-            try:
-                with urllib.request.urlopen(request, timeout=JSON_TIMEOUT,
-                                            context=_SSL) as resp:
-                    data = json.loads(resp.read().decode("utf-8", "replace"))
-            except Exception as e:
-                last = f"browsec {base}: {type(e).__name__}"
-                continue
-
-            countries = data.get("countries") if isinstance(data, dict) else None
-            if not isinstance(countries, dict):
-                last = "browsec bad payload"
-                continue
-            pool = {}
-            for code, info in countries.items():
-                if not isinstance(info, dict):
-                    continue
-                nodes = []
-                for item in (info.get("servers") or []):
-                    if not isinstance(item, dict):
-                        continue
-                    host = item.get("host")
-                    port = item.get("port")
-                    if not host or not port:
-                        continue
-                    try:
-                        nodes.append((str(host), int(port)))
-                    except (TypeError, ValueError):
-                        continue
-                if nodes:
-                    pool[str(code).lower()] = nodes
-            if not pool:
-                last = "browsec no free servers"
-                continue
+        # Single-flight: список стран грузит один поток, остальные ждут его
+        # результат. Раньше после рестарта моста в API уходило до шести
+        # параллельных запросов (и это давало 429).
+        with self._pool_lock:
+            now = time.time()
             with self._lock:
-                self._pool = pool
-                self._pool_ts = now
-                self._pool_error = None
-            self._log(f"browsec: стран в пуле {len(pool)} ({base})")
-            return dict(pool)
+                if self._pool and now - self._pool_ts < self.list_ttl:
+                    return dict(self._pool)
+                if self._pool_error and now < self._pool_error[0]:
+                    raise ProviderError(self._pool_error[1])
 
-        with self._lock:
-            self._pool_error = (time.time() + 15, last)
-        raise ProviderError(last)
+            last = "browsec: no api urls"
+            for base in self.urls:
+                url = f"{base}/servers?stdomains=1&cid={urllib.parse.quote(self.cid)}"
+                request = urllib.request.Request(url, headers={
+                    "User-Agent": JSON_UA,
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                    "Pragma": "no-cache",
+                })
+                try:
+                    with urllib.request.urlopen(request, timeout=JSON_TIMEOUT,
+                                                context=_SSL) as resp:
+                        data = json.loads(resp.read().decode("utf-8", "replace"))
+                except Exception as e:
+                    last = f"browsec {base}: {type(e).__name__}"
+                    continue
+
+                countries = data.get("countries") if isinstance(data, dict) else None
+                if not isinstance(countries, dict):
+                    last = "browsec bad payload"
+                    continue
+                pool = {}
+                for code, info in countries.items():
+                    if not isinstance(info, dict):
+                        continue
+                    nodes = []
+                    for item in (info.get("servers") or []):
+                        if not isinstance(item, dict):
+                            continue
+                        host = item.get("host")
+                        port = item.get("port")
+                        if not host or not port:
+                            continue
+                        try:
+                            nodes.append((str(host), int(port)))
+                        except (TypeError, ValueError):
+                            continue
+                    if nodes:
+                        pool[str(code).lower()] = nodes
+                if not pool:
+                    last = "browsec no free servers"
+                    continue
+                with self._lock:
+                    self._pool = pool
+                    self._pool_ts = now
+                    self._pool_error = None
+                self._log(f"browsec: стран в пуле {len(pool)} ({base})")
+                return dict(pool)
+
+            with self._lock:
+                self._pool_error = (time.time() + 15, last)
+            raise ProviderError(last)
 
     def get(self, key=None, force=False):
         code = str(key or self.default_country).lower()
