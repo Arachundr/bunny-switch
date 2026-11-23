@@ -263,6 +263,7 @@ namespace BunnySwitch
         private readonly Label lblSession = new Label();
         private readonly CheckBox chkAuto = new CheckBox();
         private readonly CheckBox chkStartup = new CheckBox();
+        private readonly CheckBox chkBrowserCache = new CheckBox();
         private readonly Button btnReconnect = new Button();
         private readonly RadioButton rbFrankfurt = new RadioButton();
         private readonly RadioButton rbNetherlands = new RadioButton();
@@ -365,7 +366,7 @@ namespace BunnySwitch
         private void BuildUi()
         {
             Text = "BunnySwitch — бесплатный интернет через Bunny VPN";
-            ClientSize = new Size(640, 732);
+            ClientSize = new Size(640, 764);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -490,17 +491,25 @@ namespace BunnySwitch
             txtLog.Font = new Font("Consolas", 8.5f);
             grpLog.Controls.Add(txtLog);
 
-            btnProxyBridge.SetBounds(12, 632, 200, 32);
+            btnProxyBridge.SetBounds(12, 660, 200, 32);
             btnProxyBridge.Text = "Открыть ProxyBridge";
             btnProxyBridge.Click += OnOpenProxyBridge;
             Controls.Add(btnProxyBridge);
 
-            btnMinimize.SetBounds(224, 632, 190, 32);
+            // Браузерный резерв: разрешать чтение сессии из кэша браузера,
+            // когда API Bunny недоступен. Выключено — только API.
+            chkBrowserCache.SetBounds(12, 624, 616, 24);
+            chkBrowserCache.Text = "Браузерный резерв: читать сессию из кэша браузера, если API недоступен";
+            chkBrowserCache.Checked = true;
+            chkBrowserCache.CheckedChanged += OnBrowserCacheChanged;
+            Controls.Add(chkBrowserCache);
+
+            btnMinimize.SetBounds(224, 660, 190, 32);
             btnMinimize.Text = "Свернуть в трей";
             btnMinimize.Click += delegate { HideToTray(); };
             Controls.Add(btnMinimize);
 
-            lblVersion.SetBounds(470, 638, 158, 20);
+            lblVersion.SetBounds(470, 666, 158, 20);
             lblVersion.TextAlign = ContentAlignment.MiddleRight;
             lblVersion.ForeColor = Color.Gray;
             lblVersion.Text = "v1.2";
@@ -633,16 +642,30 @@ namespace BunnySwitch
                 finally { updating = false; }
             }
 
+            updating = true;
+            try
+            {
+                bool allowBrowserCache = true;
+                if (settings.TryGetValue("allow_browser_cache", out value))
+                {
+                    try { allowBrowserCache = Convert.ToBoolean(value); }
+                    catch { allowBrowserCache = true; }
+                }
+                chkBrowserCache.Checked = allowBrowserCache;
+            }
+            finally { updating = false; }
+
             if (droppedBridgeApps)
                 SaveSettings();
         }
 
         private void SaveSettings()
         {
-            // GUI владеет только apps / env_apps / autostart. Остальное (provider,
-            // current_server, autoswitch, failover, providers) может менять мост,
-            // поэтому перед записью перечитываем файл и поверх свежих данных
-            // кладём только свои поля. Иначе старый снимок затирал выбор моста.
+            // GUI владеет только apps / env_apps / autostart / allow_browser_cache.
+            // Остальное (provider, current_server, autoswitch, failover, providers)
+            // может менять мост, поэтому перед записью перечитываем файл и поверх
+            // свежих данных кладём только свои поля. Иначе старый снимок затирал
+            // выбор моста.
             try
             {
                 Directory.CreateDirectory(configDir);
@@ -672,6 +695,7 @@ namespace BunnySwitch
                     envRaw.Add(app.ToSettings());
                 target["env_apps"] = envRaw.ToArray();
                 target["autostart"] = chkStartup.Checked;
+                target["allow_browser_cache"] = chkBrowserCache.Checked;
 
                 string tmp = settingsPath + ".tmp";
                 try
@@ -2248,9 +2272,35 @@ namespace BunnySwitch
             StartProxyBridge();
         }
 
-        private void OnStartupChanged(object sender, EventArgs e)
+        private void OnBrowserCacheChanged(object sender, EventArgs e)
         {
             if (updating)
+                return;
+            bool enabled = chkBrowserCache.Checked;
+            SaveSettings();
+            Log(enabled ? "Браузерный резерв включён"
+                        : "Браузерный резерв выключен (только API)");
+            // Мост читает флаг при старте, поэтому перезапускаем его.
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { HttpGet("http://127.0.0.1:" + port + "/bunny-bridge-stop", 3000); }
+                catch { }
+                try
+                {
+                    if (bridgeProcess != null && !bridgeProcess.HasExited)
+                        bridgeProcess.WaitForExit(4000);
+                }
+                catch { }
+                StartBridge();
+                if (WaitBridge(30))
+                    Log("Мост перезапущен с новым браузерным резервом");
+                else
+                    Log("Мост не поднялся после смены браузерного резерва");
+            });
+        }
+
+        private void OnStartupChanged(object sender, EventArgs e)
+        {            if (updating)
                 return;
             bool enabled = chkStartup.Checked;
             SaveSettings();

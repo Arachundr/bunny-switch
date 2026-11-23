@@ -5,7 +5,8 @@
 
 Основной путь — API (браузер не нужен). Если API недоступен или вернул ошибку,
 используется fallback: чтение живой сессии из кэша любого Chromium-профиля,
-где установлено расширение Bunny.
+где установлено расширение Bunny. Резерв можно отключить флагом
+allow_browser_cache (галочка в GUI, ключ settings.json).
 
 Модуль ничего не печатает и не логирует пароли.
 """
@@ -40,7 +41,9 @@ USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 SESSION_TTL_DEFAULT_MS = 30 * 60 * 1000
 REFRESH_SKEW_MS = 90 * 1000  # обновлять за 90 секунд до истечения
 
-_SSL = ssl._create_unverified_context()
+# Сертификат bal.clause.su проверяем по-настоящему: подмена ответа API означает
+# утечку логина/пароля прокси посторонним.
+_SSL = ssl.create_default_context()
 
 
 class SessionError(Exception):
@@ -256,9 +259,10 @@ def read_browser_sessions():
 class SessionManager:
     """Кэширует сессию на сервер, обновляет по истечении, умеет fallback."""
 
-    def __init__(self, install_id, log=None):
+    def __init__(self, install_id, log=None, allow_browser_cache=True):
         self.install_id = install_id
         self._log = log or (lambda message: None)
+        self.allow_browser_cache = bool(allow_browser_cache)
         self._lock = threading.Lock()
         self._cache = {}          # server_key -> session
         self._last_error = ""
@@ -295,7 +299,11 @@ class SessionManager:
             self._last_error = str(e)
             self._log(f"api session failed for {server_key}: {e}")
 
-        # 2. Fallback: кэш браузера
+        # 2. Fallback: кэш браузера (только если резерв разрешён в настройках)
+        if not self.allow_browser_cache:
+            self._log(f"browser fallback disabled for {server_key}")
+            raise SessionError(self._last_error or "session unavailable")
+
         try:
             for session in read_browser_sessions():
                 if session.get("server_key") and session["server_key"] != server_key:

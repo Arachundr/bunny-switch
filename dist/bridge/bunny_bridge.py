@@ -908,7 +908,7 @@ def main():
     server.listen(64)
     log(f"LISTEN {LISTEN[0]}:{LISTEN[1]} {VERSION} pid={os.getpid()} "
         f"provider={current_provider()} server={current_server()} "
-        f"install_id={_INSTALL_ID}")
+        f"install_id={'есть' if _INSTALL_ID else 'нет'}")
 
     threading.Thread(target=health_loop, daemon=True).start()
 

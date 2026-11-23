@@ -274,7 +274,10 @@ class BunnyProvider(Provider):
 
     def __init__(self, name, config, install_id=None, log=None):
         super().__init__(name, config, install_id, log)
-        self._manager = bunny_api.SessionManager(install_id, log=log)
+        allow_cache = self.config.get("allow_browser_cache", True)
+        self.allow_browser_cache = bool(allow_cache)
+        self._manager = bunny_api.SessionManager(
+            install_id, log=log, allow_browser_cache=self.allow_browser_cache)
 
     def servers(self):
         return [(key, bunny_api.SERVER_TITLES.get(key, key)) for key in bunny_api.SERVERS]
@@ -730,6 +733,17 @@ def build_registry(settings, install_id, log=None):
     raw = settings.get("providers")
     if not isinstance(raw, dict) or not raw:
         raw = _copy_defaults()
+
+    # Верхнеуровневый allow_browser_cache (галочка GUI) относится к Bunny:
+    # аккуратно переносим его в конфиг провайдера, не затирая явное значение.
+    top_cache = settings.get("allow_browser_cache")
+    if isinstance(top_cache, bool):
+        bunny_cfg = raw.get("bunny")
+        if isinstance(bunny_cfg, dict) and "allow_browser_cache" not in bunny_cfg:
+            bunny_cfg = dict(bunny_cfg)
+            bunny_cfg["allow_browser_cache"] = top_cache
+            raw = dict(raw)
+            raw["bunny"] = bunny_cfg
 
     registry = {}
     normalized = {}

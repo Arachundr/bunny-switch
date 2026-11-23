@@ -116,16 +116,39 @@ def load_settings():
     return data
 
 
+def _read_settings_for_save(attempts=6):
+    """Читает settings.json для слияния.
+
+    GUI может в этот момент переписывать файл (tmp + replace), тогда open()
+    кратковременно падает с OSError — повторяем. Битый JSON не лечится
+    повтором, поэтому ValueError сразу возвращается наружу.
+    """
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            with open(SETTINGS, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except ValueError as e:
+            last_error = e
+            break
+        except OSError as e:
+            last_error = e
+            time.sleep(0.05 * (attempt + 1))
+    return last_error
+
+
 def save_settings():
-    data = {}
-    try:
-        with open(SETTINGS, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        log("save settings skipped: unreadable")
+    """Сохраняет provider/current_server/autoswitch поверх свежего settings.json.
+
+    Мост владеет только этими тремя полями; apps/env_apps/autostart пишет GUI,
+    поэтому файл перечитывается прямо перед записью и чужие поля сохраняются.
+    """
+    data = _read_settings_for_save()
+    if isinstance(data, Exception):
+        log(f"save settings skipped: unreadable ({data})")
         return
     if not isinstance(data, dict):
-        log("save settings skipped: unreadable")
+        log("save settings skipped: unreadable (not a dict)")
         return
     with _lock:
         data["provider"] = _state["provider"]
@@ -783,6 +806,10 @@ def handle_client(client):
         if handle_control(client, line):
             return
 
+        # Не держим таймаут на время туннеля: длинные стримы LLM могут идти
+        # дольше 120 с без трафика от клиента, и старый таймаут рвал соединение.
+        client.settimeout(None)
+
         if line.startswith("CONNECT"):
             target = line.split(" ")[1]
             host, _, port = target.partition(":")
@@ -792,6 +819,7 @@ def handle_client(client):
                 port = 443
             try:
                 upstream, used = open_tunnel(host, port)
+                upstream.settimeout(None)
             except Exception as e:
                 log(f"CONNECT {host}:{port} FAIL {e}")
                 respond_text(client, f"bridge: {e}", "502 Bad Gateway")
@@ -829,6 +857,7 @@ def handle_client(client):
         port = int(match.group(2) or 80)
         try:
             upstream, _used = open_tunnel(host, port)
+            upstream.settimeout(None)
         except Exception as e:
             log(f"HTTP {host}:{port} FAIL {e}")
             respond_text(client, f"bridge: {e}", "502 Bad Gateway")
@@ -879,7 +908,7 @@ def main():
     server.listen(64)
     log(f"LISTEN {LISTEN[0]}:{LISTEN[1]} {VERSION} pid={os.getpid()} "
         f"provider={current_provider()} server={current_server()} "
-        f"install_id={_INSTALL_ID}")
+        f"install_id={'есть' if _INSTALL_ID else 'нет'}")
 
     threading.Thread(target=health_loop, daemon=True).start()
 

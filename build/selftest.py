@@ -6,6 +6,8 @@
 Что проверяется для каждого провайдера:
     1. паспорт (type/scheme/allow_ports/limits) и список серверов;
     2. выдача сессии — печатается ТОЛЬКО host:port, без логина и пароля;
+       сертификат API проверяется по-настоящему;
+       флаг --no-browser-cache отключает браузерный резерв и проверяет это;
     3. реальный CONNECT через прокси к хосту health_url:443 (TLS, если схема https);
     4. политика портов: разрешён ли порт 80 (и порт самой сессии).
 
@@ -180,6 +182,9 @@ def main(argv=None):
     parser.add_argument("names", nargs="*",
                         help="имена провайдеров из settings.json "
                              "(по умолчанию — все включённые)")
+    parser.add_argument("--no-browser-cache", action="store_true",
+                        help="запретить браузерный резерв (как галочка "
+                             "«Браузерный резерв» выключена в GUI)")
     args = parser.parse_args(argv)
 
     path = config_path()
@@ -187,11 +192,23 @@ def main(argv=None):
     install_id = load_install_id(path)
     print(f"конфиг: {path}")
     print(f"install_id: {'есть' if install_id else 'нет (пустой)'}")
+    if args.no_browser_cache:
+        settings["allow_browser_cache"] = False
+    top_cache = settings.get("allow_browser_cache", True)
+    print(f"браузерный резерв: {'выкл (только API)' if top_cache is False else 'вкл'}")
 
     def log(message):
         print(f"    . {message}")
 
     registry, settings = providers.build_registry(settings, install_id, log)
+
+    # Флаг должен дойти до SessionManager, иначе галочка в GUI — обманка.
+    if args.no_browser_cache:
+        for name, provider in registry.items():
+            if getattr(provider, "type", None) == "bunny":
+                ok = getattr(provider, "allow_browser_cache", None) is False
+                print(f"  [{'OK' if ok else 'FAIL'}] {name}: браузерный резерв "
+                      f"{'отключён' if ok else 'ВСЁ ЕЩЁ ВКЛЮЧЁН'}")
 
     wanted = [str(name) for name in args.names]
     if wanted:
