@@ -257,6 +257,24 @@ namespace BunnySwitch
         private readonly Icon iconRed;
         private float scale = 1f;
 
+        // Масштабирование интерфейса (Фаза 8): базовые координаты и шрифты
+        // запоминаются один раз в логических пикселях 96 dpi, а ApplyScale()
+        // пересчитывает их под текущий DPI. Шрифты задаются в пикселях,
+        // поэтому текст и рамки масштабируются согласованно.
+        private readonly Dictionary<Control, Rectangle> baseBounds = new Dictionary<Control, Rectangle>();
+        private readonly Dictionary<Control, Font> baseFonts = new Dictionary<Control, Font>();
+        private Size baseClientSize = Size.Empty;
+
+        private readonly ToolTip tips = new ToolTip();
+
+        // Поведение крестика/трея (Фаза 8): "" — спросить, "tray" — в трей, "exit" — выйти.
+        private string closeAction = "";
+        private bool firstRunDone;
+        private bool firstRun;
+        // Тестовый хук: зафиксировать масштаб интерфейса (например 96 → 100%),
+        // чтобы проверить вёрстку на нетипичном DPI без смены настроек экрана.
+        private bool testScale;
+
         private readonly Label lblStatus = new Label();
         private readonly Label lblServer = new Label();
         private readonly Label lblLatency = new Label();
@@ -265,9 +283,10 @@ namespace BunnySwitch
         private readonly CheckBox chkStartup = new CheckBox();
         private readonly CheckBox chkBrowserCache = new CheckBox();
         private readonly Button btnReconnect = new Button();
-        private readonly RadioButton rbFrankfurt = new RadioButton();
-        private readonly RadioButton rbNetherlands = new RadioButton();
-        private readonly RadioButton rbVienna = new RadioButton();
+        private readonly Panel pnlServers = new Panel();
+        private readonly List<RadioButton> serverRadios = new List<RadioButton>();
+        private readonly List<string> serverKeys = new List<string>();
+        private string serverListSignature = "";
         private readonly ListBox lstApps = new ListBox();
         private readonly Button btnAdd = new Button();
         private readonly Button btnRemove = new Button();
@@ -328,21 +347,43 @@ namespace BunnySwitch
             guiLog = Path.Combine(logsDir, "gui.log");
             port = ParsePort();
             noProxyBridge = Environment.GetEnvironmentVariable("BUNNY_NO_PROXYBRIDGE") == "1";
-            trayMode = Array.IndexOf(Environment.GetCommandLineArgs(), "--show") < 0;
+            bool hasShow = Array.IndexOf(Environment.GetCommandLineArgs(), "--show") >= 0;
             iconBlue = MakeIcon(Color.FromArgb(0, 114, 206));
             iconRed = MakeIcon(Color.FromArgb(200, 48, 48));
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
                 scale = g.DpiX / 96f;
+
+            string dpiOverride = Environment.GetEnvironmentVariable("BUNNY_TEST_UI_DPI");
+            int testDpi;
+            if (!string.IsNullOrEmpty(dpiOverride) && int.TryParse(dpiOverride, out testDpi)
+                && testDpi >= 48 && testDpi <= 480)
+            {
+                scale = testDpi / 96f;
+                testScale = true;
+            }
 
             BuildUi();
             BuildTray();
             LoadSettings();
             FillApps();
 
+            // Первый запуск (нет settings.json или ещё не отмечали first_run_done) —
+            // показать окно. Иначе, как и раньше, без --show стартуем в трее.
+            firstRun = !File.Exists(settingsPath) || !firstRunDone;
+            trayMode = !hasShow && !firstRun;
+
             Shown += delegate
             {
                 if (trayMode)
                     Hide();
+                if (firstRun)
+                {
+                    // Первый запуск: показать окно и запомнить, что он состоялся.
+                    firstRun = false;
+                    firstRunDone = true;
+                    ShowFromTray();
+                    SaveSettings();
+                }
                 ThreadPool.QueueUserWorkItem(delegate { InitializeAll(); });
             };
             FormClosing += OnFormClosing;
@@ -423,26 +464,10 @@ namespace BunnySwitch
             cmbProvider.SelectedIndexChanged += OnProviderSelected;
             grpServers.Controls.Add(cmbProvider);
 
-            rbFrankfurt.SetBounds(14, 54, 588, 24);
-            rbFrankfurt.Text = "Франкфурт";
-            rbFrankfurt.Tag = "frankfurt";
-            rbFrankfurt.CheckedChanged += OnServerChecked;
-            rbFrankfurt.Click += OnServerClick;
-            grpServers.Controls.Add(rbFrankfurt);
-
-            rbNetherlands.SetBounds(14, 80, 588, 24);
-            rbNetherlands.Text = "Нидерланды";
-            rbNetherlands.Tag = "netherlands_free";
-            rbNetherlands.CheckedChanged += OnServerChecked;
-            rbNetherlands.Click += OnServerClick;
-            grpServers.Controls.Add(rbNetherlands);
-
-            rbVienna.SetBounds(14, 106, 588, 24);
-            rbVienna.Text = "Вена";
-            rbVienna.Tag = "vienna_free";
-            rbVienna.CheckedChanged += OnServerChecked;
-            rbVienna.Click += OnServerClick;
-            grpServers.Controls.Add(rbVienna);
+            pnlServers.SetBounds(12, 50, 592, 84);
+            pnlServers.AutoScroll = true;
+            pnlServers.BorderStyle = BorderStyle.None;
+            grpServers.Controls.Add(pnlServers);
 
             grpApps.SetBounds(12, 272, 616, 176);
             grpApps.Text = "Приложения через прокси";
@@ -515,8 +540,22 @@ namespace BunnySwitch
             lblVersion.Text = "v3";
             Controls.Add(lblVersion);
 
-            ScaleAll(this);
-            ClientSize = new Size(S(ClientSize.Width), S(ClientSize.Height));
+            baseFonts[this] = new Font("Segoe UI", 9f);
+            baseFonts[lblStatus] = new Font("Segoe UI", 14f, FontStyle.Bold);
+            baseFonts[txtLog] = new Font("Consolas", 8.5f);
+            baseClientSize = ClientSize;
+            CaptureBase(this);
+            ApplyScale();
+
+            tips.AutoPopDelay = 12000;
+            tips.InitialDelay = 500;
+            tips.ReshowDelay = 200;
+            tips.SetToolTip(btnApply, "Применить список: .exe перехватывается по имени процесса, .py/.cmd/.bat — через переменные окружения.");
+            tips.SetToolTip(btnLaunch, "Запустить выбранную программу из списка (работает для [env]-записей).");
+            tips.SetToolTip(btnAdd, "Добавить .exe или скрипт в список приложений через прокси.");
+            tips.SetToolTip(btnRemove, "Убрать выбранную программу из списка.");
+            tips.SetToolTip(btnReconnect, "Переподключить мост к выбранному серверу.");
+            tips.SetToolTip(chkBrowserCache, "Разрешить брать сессию из кэша браузера, если API Bunny недоступно.");
         }
 
         private int S(int value)
@@ -524,15 +563,103 @@ namespace BunnySwitch
             return (int)Math.Round(value * scale);
         }
 
-        private void ScaleAll(Control parent)
+        // Запоминает координаты в логических пикселях (96 dpi) до масштабирования.
+        private void CaptureBase(Control parent)
         {
             foreach (Control control in parent.Controls)
             {
-                control.Bounds = new Rectangle(
-                    S(control.Left), S(control.Top), S(control.Width), S(control.Height));
+                baseBounds[control] = control.Bounds;
                 if (control.Controls.Count > 0)
-                    ScaleAll(control);
+                    CaptureBase(control);
             }
+        }
+
+        private Font ScaledFont(Font design)
+        {
+            return new Font(design.FontFamily, design.SizeInPoints * 96f / 72f * scale,
+                design.Style, GraphicsUnit.Pixel);
+        }
+
+        // Пересчитывает геометрию и шрифты под текущий DPI.
+        private void ApplyScale()
+        {
+            SuspendLayout();
+            try
+            {
+                Font design;
+                if (baseFonts.TryGetValue(this, out design))
+                    Font = ScaledFont(design);
+                if (baseFonts.TryGetValue(lblStatus, out design))
+                    lblStatus.Font = ScaledFont(design);
+                if (baseFonts.TryGetValue(txtLog, out design))
+                    txtLog.Font = ScaledFont(design);
+
+                foreach (KeyValuePair<Control, Rectangle> pair in baseBounds)
+                {
+                    Rectangle b = pair.Value;
+                    pair.Key.SetBounds(S(b.X), S(b.Y), S(b.Width), S(b.Height));
+                }
+                for (int i = 0; i < serverRadios.Count; i++)
+                    serverRadios[i].SetBounds(0, S(2 + i * 26), S(556), S(24));
+                if (!baseClientSize.IsEmpty)
+                    ClientSize = new Size(S(baseClientSize.Width), S(baseClientSize.Height));
+            }
+            finally
+            {
+                ResumeLayout(true);
+            }
+        }
+
+        // Смена монитора с другим DPI: пересчитать масштаб и не дать окну уехать за экран.
+        protected override void OnDpiChanged(DpiChangedEventArgs e)
+        {
+            try
+            {
+                base.OnDpiChanged(e);
+                if (testScale)
+                    return;
+                float next = e.DeviceDpiNew / 96f;
+                if (next >= 0.5f && Math.Abs(next - scale) > 0.001f)
+                {
+                    scale = next;
+                    ApplyScale();
+                    Rectangle r = e.SuggestedRectangle;
+                    Bounds = new Rectangle(r.X, r.Y, r.Width, r.Height);
+                    ClampToScreen();
+                }
+            }
+            catch { }
+        }
+
+        // Стартовый DPI берём у самого окна после первого показа: к этому моменту
+        // окно уже размещено на своём мониторе.
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            if (testScale)
+                return;
+            try
+            {
+                float actual = GetDpiForWindow(Handle) / 96f;
+                if (actual >= 0.5f && Math.Abs(actual - scale) > 0.001f)
+                {
+                    scale = actual;
+                    ApplyScale();
+                }
+            }
+            catch { }
+        }
+
+        private void ClampToScreen()
+        {
+            Rectangle area = Screen.FromControl(this).WorkingArea;
+            int x = Math.Max(area.Left, Math.Min(Left, area.Right - Width));
+            int y = Math.Max(area.Top, Math.Min(Top, area.Bottom - Height));
+            if (x != Left || y != Top)
+                Location = new Point(x, y);
         }
 
         private void BuildTray()
@@ -655,6 +782,14 @@ namespace BunnySwitch
             }
             finally { updating = false; }
 
+            if (settings.TryGetValue("close_action", out value) && value != null)
+                closeAction = Convert.ToString(value);
+            if (settings.TryGetValue("first_run_done", out value) && value != null)
+            {
+                try { firstRunDone = Convert.ToBoolean(value); }
+                catch { firstRunDone = false; }
+            }
+
             if (droppedBridgeApps)
                 SaveSettings();
         }
@@ -696,6 +831,8 @@ namespace BunnySwitch
                 target["env_apps"] = envRaw.ToArray();
                 target["autostart"] = chkStartup.Checked;
                 target["allow_browser_cache"] = chkBrowserCache.Checked;
+                target["close_action"] = closeAction;
+                target["first_run_done"] = firstRunDone;
 
                 string tmp = settingsPath + ".tmp";
                 try
@@ -1598,13 +1735,8 @@ namespace BunnySwitch
             try
             {
                 chkAuto.Checked = autoSwitch;
-                bool onBunny = providerKey == "bunny";
-                rbFrankfurt.Checked = onBunny && currentServer == "frankfurt";
-                rbNetherlands.Checked = onBunny && currentServer == "netherlands_free";
-                rbVienna.Checked = onBunny && currentServer == "vienna_free";
-                rbFrankfurt.Text = "Франкфурт" + (onBunny && currentServer == "frankfurt" ? "  — текущий" : "");
-                rbNetherlands.Text = "Нидерланды" + (onBunny && currentServer == "netherlands_free" ? "  — текущий" : "");
-                rbVienna.Text = "Вена" + (onBunny && currentServer == "vienna_free" ? "  — текущий" : "");
+                ApplyServers(data.ContainsKey("servers")
+                    ? data["servers"] as System.Collections.ArrayList : null, providerKey);
             }
             finally
             {
@@ -1817,7 +1949,7 @@ namespace BunnySwitch
                 return;
             string key = Convert.ToString(radio.Tag);
             if (key != currentServer)
-                SwitchTo(key);
+                SwitchToServer(key);
         }
 
         private void OnServerClick(object sender, EventArgs e)
@@ -1825,6 +1957,75 @@ namespace BunnySwitch
             RadioButton radio = sender as RadioButton;
             if (radio != null && Convert.ToString(radio.Tag) == currentServer)
                 radio.Checked = true;
+        }
+
+        // Список серверов строится из /bunny-bridge-status (поле servers),
+        // а не из жёстко зашитых трёх узлов Bunny — так видны и страны Browsec.
+        private void ApplyServers(System.Collections.ArrayList list, string providerKey)
+        {
+            List<string> keys = new List<string>();
+            List<string> titles = new List<string>();
+            if (list != null)
+            {
+                foreach (object item in list)
+                {
+                    Dictionary<string, object> entry = item as Dictionary<string, object>;
+                    if (entry == null || !entry.ContainsKey("key"))
+                        continue;
+                    keys.Add(Convert.ToString(entry["key"]));
+                    titles.Add(entry.ContainsKey("title") ? Convert.ToString(entry["title"])
+                        : Convert.ToString(entry["key"]));
+                }
+            }
+
+            string signature = providerKey + "|" + string.Join("|", keys.ToArray());
+            if (signature != serverListSignature)
+            {
+                RebuildServerRadios(keys, titles);
+                serverListSignature = signature;
+            }
+
+            serverKeys.Clear();
+            serverKeys.AddRange(keys);
+            for (int i = 0; i < serverRadios.Count && i < keys.Count; i++)
+            {
+                bool current = keys[i] == currentServer;
+                string text = titles[i] + (current ? "  — текущий" : "");
+                if (serverRadios[i].Text != text)
+                    serverRadios[i].Text = text;
+                if (serverRadios[i].Checked != current)
+                    serverRadios[i].Checked = current;
+            }
+        }
+
+        private void RebuildServerRadios(List<string> keys, List<string> titles)
+        {
+            pnlServers.SuspendLayout();
+            try
+            {
+                Control[] old = new Control[pnlServers.Controls.Count];
+                pnlServers.Controls.CopyTo(old, 0);
+                foreach (Control control in old)
+                    control.Dispose();
+                pnlServers.Controls.Clear();
+                serverRadios.Clear();
+
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    RadioButton radio = new RadioButton();
+                    radio.SetBounds(0, S(2 + i * 26), S(556), S(24));
+                    radio.Text = titles[i];
+                    radio.Tag = keys[i];
+                    radio.CheckedChanged += OnServerChecked;
+                    radio.Click += OnServerClick;
+                    pnlServers.Controls.Add(radio);
+                    serverRadios.Add(radio);
+                }
+            }
+            finally
+            {
+                pnlServers.ResumeLayout();
+            }
         }
 
         private void SwitchTo(string key)
@@ -1836,7 +2037,8 @@ namespace BunnySwitch
             {
                 try
                 {
-                    string result = HttpGet("http://127.0.0.1:" + port + "/bunny-bridge-switch?server=" + key, 20000);
+                    string result = HttpGet("http://127.0.0.1:" + port + "/bunny-bridge-switch?server="
+                        + Uri.EscapeDataString(key), 20000);
                     Log("Ответ: " + Shorten(result, 200));
                     UpdateStatus();
                 }
@@ -1845,6 +2047,15 @@ namespace BunnySwitch
                     Log("Ошибка переключения: " + e.Message);
                 }
             });
+        }
+
+        // Сервер внутри активного провайдера: мост понимает формат "провайдер:сервер".
+        private void SwitchToServer(string key)
+        {
+            if (string.IsNullOrEmpty(key))
+                return;
+            string provider = string.IsNullOrEmpty(currentProvider) ? "bunny" : currentProvider;
+            SwitchTo(provider + ":" + key);
         }
 
         private void ApplyProviders(Dictionary<string, object> data)
@@ -2330,13 +2541,14 @@ namespace BunnySwitch
             });
         }
 
-        private static string NextServer(string key)
+        private string NextServer(string key)
         {
-            string[] order = { "frankfurt", "netherlands_free", "vienna_free" };
-            int index = Array.IndexOf(order, key);
+            if (serverKeys.Count == 0)
+                return "";
+            int index = serverKeys.IndexOf(key);
             if (index < 0)
-                return order[0];
-            return order[(index + 1) % order.Length];
+                return serverKeys[0];
+            return serverKeys[(index + 1) % serverKeys.Count];
         }
 
         // ------------------------------------------------------------ tray / exit
@@ -2360,7 +2572,83 @@ namespace BunnySwitch
             if (exiting)
                 return;
             e.Cancel = true;
-            HideToTray();
+            if (closeAction == "tray")
+            {
+                HideToTray();
+                return;
+            }
+            if (closeAction == "exit")
+            {
+                ExitApp();
+                return;
+            }
+            bool remember;
+            string choice = AskCloseAction(out remember);
+            if (remember && choice != "")
+            {
+                closeAction = choice;
+                SaveSettings();
+            }
+            if (choice == "tray")
+                HideToTray();
+            else if (choice == "exit")
+                ExitApp();
+        }
+
+        // Крестик: спросить «в трей или выйти?» и, если попросили, запомнить выбор.
+        private string AskCloseAction(out bool remember)
+        {
+            remember = false;
+            string choice = "";
+            using (Form dlg = new Form())
+            {
+                dlg.Text = AppName;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.MinimizeBox = false;
+                dlg.MaximizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.Font = Font;
+                dlg.ClientSize = new Size(S(430), S(168));
+
+                Label message = new Label();
+                message.SetBounds(S(14), S(14), S(402), S(52));
+                message.Text = "Свернуть в трей (интернет продолжит работать) или закрыть программу?";
+                dlg.Controls.Add(message);
+
+                CheckBox rememberBox = new CheckBox();
+                rememberBox.SetBounds(S(14), S(70), S(402), S(24));
+                rememberBox.Text = "Запомнить выбор и больше не спрашивать";
+                dlg.Controls.Add(rememberBox);
+
+                Button trayButton = new Button();
+                trayButton.SetBounds(S(14), S(118), S(124), S(34));
+                trayButton.Text = "В трей";
+                trayButton.DialogResult = DialogResult.OK;
+                dlg.Controls.Add(trayButton);
+
+                Button exitButton = new Button();
+                exitButton.SetBounds(S(150), S(118), S(124), S(34));
+                exitButton.Text = "Выйти";
+                dlg.Controls.Add(exitButton);
+
+                Button cancelButton = new Button();
+                cancelButton.SetBounds(S(286), S(118), S(130), S(34));
+                cancelButton.Text = "Отмена";
+                cancelButton.DialogResult = DialogResult.Cancel;
+                dlg.Controls.Add(cancelButton);
+
+                dlg.AcceptButton = trayButton;
+                dlg.CancelButton = cancelButton;
+                exitButton.Click += delegate { choice = "exit"; dlg.DialogResult = DialogResult.OK; };
+                dlg.FormClosing += delegate { if (choice == "" && dlg.DialogResult == DialogResult.OK) choice = "tray"; };
+
+                dlg.ShowDialog(this);
+                remember = rememberBox.Checked;
+                if (dlg.DialogResult == DialogResult.Cancel)
+                    choice = "";
+            }
+            return choice;
         }
 
         private void ExitApp()

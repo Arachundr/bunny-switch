@@ -89,6 +89,8 @@ build\                          исходники и app.manifest (для пе�
     /platform:anycpu /optimize+ /out:..\dist\BunnySwitch.exe ^
     /win32manifest:app.manifest /r:System.Web.Extensions.dll BunnySwitch.cs
 Важно: запускать из папки build, иначе csc путает относительные пути.
+Рядом с exe должен лежать dist\BunnySwitch.exe.config (PerMonitorV2) — он задаёт
+корректное масштабирование интерфейса при 125/150% и смене монитора. Не удаляйте его.
 
 Единственный источник кода моста — build\*.py
 ---------------------------------------------

@@ -1,0 +1,15 @@
+Фаза 8 (З4 + UX): DPI, первый запуск, крестик, серверы из статуса
+
+- Масштабирование: базовые координаты и пиксельные шрифты + ApplyScale();
+  OnDpiChanged (DeviceDpiNew, SuggestedRectangle, ClampToScreen), OnShown
+  уточняет масштаб по GetDpiForWindow. Новый dist/BunnySwitch.exe.config:
+  PerMonitorV2, EnableWindowsFormsHighDpiAutoResizing=false.
+- Первый запуск показывает окно и пишет first_run_done; без --show после
+  этого — как раньше, в трей.
+- Крестик: диалог «В трей / Выйти / Отмена» с галочкой «Запомнить выбор»;
+  close_action=tray/exit применяется молча; выбор в settings.json.
+- Список серверов строится из /bunny-bridge-status (servers, прокрутка),
+  переключение через «провайдер:сервер» — работают страны Browsec.
+- Подсказки у «Применить», «Запустить» и соседних кнопок.
+- Тест-хук BUNNY_TEST_UI_DPI для проверки вёрстки на 100%.
+- verify_phase8.py: 19/19; старый exe падает 4 проверками; test_phase1 19/19.
