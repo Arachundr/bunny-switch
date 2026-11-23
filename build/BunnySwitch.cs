@@ -40,7 +40,32 @@ namespace BunnySwitch
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm());
+            // Аварийный выход: во что бы то ни стало вернуть прежние настройки прокси,
+            // чтобы не остаться «без интернета» после падения GUI.
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate { RestoreProxyOnCrash(); };
+            AppDomain.CurrentDomain.UnhandledException += delegate { RestoreProxyOnCrash(); };
+            AppDomain.CurrentDomain.ProcessExit += delegate { RestoreProxyOnCrash(); };
+            try
+            {
+                Application.Run(new MainForm());
+            }
+            catch
+            {
+                RestoreProxyOnCrash();
+                throw;
+            }
+        }
+
+        internal static void RestoreProxyOnCrash()
+        {
+            try
+            {
+                string configDir = Path.Combine(
+                    AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar), "config");
+                MainForm.TryRestoreProxyBackup(Path.Combine(configDir, "system_proxy_backup.json"));
+            }
+            catch { }
         }
 
         internal static bool CanWriteProfileDir()
@@ -262,7 +287,12 @@ namespace BunnySwitch
 
         private NotifyIcon tray;
         private System.Windows.Forms.Timer timer;
+        private System.Windows.Forms.Timer testExitTimer;
         private Process bridgeProcess;
+        // Наш собственный ProxyBridge (тот, что запустили мы). Чужие экземпляры
+        // (служба ProxyBridgeSvc, другая установка) не трогаем никогда.
+        private Process proxyProcess;
+        private int proxyPid;
         private string proxyDir;
         private List<string> apps = new List<string>();
         private readonly List<EnvApp> envApps = new List<EnvApp>();
@@ -706,6 +736,17 @@ namespace BunnySwitch
             {
                 Directory.CreateDirectory(configDir);
                 Directory.CreateDirectory(logsDir);
+
+                // Если прошлый запуск упал, оставив включённым системный прокси,
+                // возвращаем прежние настройки из резерва.
+                if (File.Exists(ProxyBackupPath))
+                {
+                    string restored = TryRestoreProxyBackup(ProxyBackupPath);
+                    if (restored == "ok")
+                        Log("Восстановлен системный прокси после прошлого сбоя");
+                    else if (restored != null)
+                        Log("Не удалось восстановить прокси после сбоя: " + restored);
+                }
                 Log("Запуск BunnySwitch (" + WindowsIdentity.GetCurrent().Name
                     + ", elevated=" + Program.IsElevated()
                     + ", IL=" + Program.IntegrityLevel()
@@ -786,6 +827,23 @@ namespace BunnySwitch
 
                 UpdateStatus();
                 Log("Готово");
+
+                // --- только для автотестов (_audit/test_phase3.py) ---
+                // Принудительно включаем системный прокси, чтобы проверить резерв.
+                if (Environment.GetEnvironmentVariable("BUNNY_FORCE_SYSTEM_PROXY") == "1")
+                    EnableSystemProxy();
+                string testExitMs = Environment.GetEnvironmentVariable("BUNNY_TEST_EXIT_MS");
+                int testExitDelay;
+                if (!string.IsNullOrEmpty(testExitMs) && int.TryParse(testExitMs, out testExitDelay) && testExitDelay > 0)
+                {
+                    Ui(delegate
+                    {
+                        testExitTimer = new System.Windows.Forms.Timer();
+                        testExitTimer.Interval = testExitDelay;
+                        testExitTimer.Tick += delegate { testExitTimer.Stop(); ExitApp(); };
+                        testExitTimer.Start();
+                    });
+                }
             }
             catch (Exception e)
             {
@@ -927,6 +985,16 @@ namespace BunnySwitch
         {
             if (proxyDir == null)
                 return;
+            if (OwnProxyBridgeAlive())
+                return;
+            if (ProxyBridgeRunning())
+            {
+                // Уже есть живой ProxyBridge (наш прежний, службы или чужой) —
+                // второй экземпляр не нужен.
+                if (proxyPid != 0)
+                    ThreadPool.QueueUserWorkItem(delegate { HideProxyBridgeWindow(); });
+                return;
+            }
             try
             {
                 string exe = Path.Combine(proxyDir, "ProxyBridge.exe");
@@ -934,8 +1002,10 @@ namespace BunnySwitch
                 info.WorkingDirectory = proxyDir;
                 info.UseShellExecute = true;
                 info.Verb = "runas";
-                Process.Start(info);
-                Log("ProxyBridge запущен");
+                Process started = Process.Start(info);
+                proxyProcess = started;
+                proxyPid = started != null ? started.Id : 0;
+                Log("ProxyBridge запущен" + (proxyPid != 0 ? " (pid " + proxyPid + ")" : ""));
                 ThreadPool.QueueUserWorkItem(delegate { HideProxyBridgeWindow(); });
             }
             catch (Exception e)
@@ -944,11 +1014,70 @@ namespace BunnySwitch
             }
         }
 
+        private bool OwnProxyBridgeAlive()
+        {
+            if (proxyPid == 0)
+                return false;
+            try
+            {
+                Process process = Process.GetProcessById(proxyPid);
+                if (process.HasExited)
+                    return false;
+                return string.Equals(process.ProcessName, "ProxyBridge", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// Останавливает только НАШ ProxyBridge (тот, что запустили мы). Чужие
+        /// экземпляры и служба ProxyBridgeSvc остаются жить.
+        private void StopOwnProxyBridge()
+        {
+            if (!OwnProxyBridgeAlive())
+            {
+                proxyPid = 0;
+                proxyProcess = null;
+                return;
+            }
+            int pid = proxyPid;
+            try
+            {
+                Process process = Process.GetProcessById(pid);
+                process.Kill();
+                process.WaitForExit(3000);
+                Log("Наш ProxyBridge остановлен (pid " + pid + ")");
+            }
+            catch (Exception e)
+            {
+                Log("Не удалось остановить наш ProxyBridge (pid " + pid + "): " + e.Message);
+            }
+            proxyPid = 0;
+            proxyProcess = null;
+        }
+
         private void HideProxyBridgeWindow()
         {
             for (int i = 0; i < 20; i++)
             {
                 Thread.Sleep(500);
+                // Сворачиваем окно только нашего процесса, чужие не трогаем.
+                if (proxyPid != 0)
+                {
+                    try
+                    {
+                        Process own = Process.GetProcessById(proxyPid);
+                        own.Refresh();
+                        if (own.MainWindowHandle != IntPtr.Zero)
+                        {
+                            ShowWindow(own.MainWindowHandle, 0);
+                            return;
+                        }
+                        continue;
+                    }
+                    catch { return; }
+                }
                 foreach (Process process in Process.GetProcessesByName("ProxyBridge"))
                 {
                     if (process.MainWindowHandle != IntPtr.Zero)
@@ -1141,9 +1270,16 @@ namespace BunnySwitch
                 return;
             }
             WriteProfile();
-            foreach (Process process in Process.GetProcessesByName("ProxyBridge"))
+            if (OwnProxyBridgeAlive())
             {
-                try { process.Kill(); } catch { }
+                StopOwnProxyBridge();
+            }
+            else if (ProxyBridgeRunning())
+            {
+                // Работает чужой ProxyBridge (служба или другая установка) —
+                // его не убиваем: профиль общий, а служба не наша.
+                Log("ProxyBridge запущен не нами — не перезапускаем");
+                return;
             }
             Thread.Sleep(900);
             StartProxyBridge();
@@ -1475,9 +1611,91 @@ namespace BunnySwitch
 
         private const int INTERNET_OPTION_SETTINGS_CHANGED = 39;
         private const int INTERNET_OPTION_REFRESH = 37;
+
+        private const string ProxyKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        private const string ProxyBackupFileName = "system_proxy_backup.json";
+        private static readonly string[] ProxyValueNames = { "ProxyEnable", "ProxyServer", "ProxyOverride" };
+
         private bool systemProxyOn;
-        private object savedProxyEnable;
-        private object savedProxyServer;
+
+        private string ProxyBackupPath
+        {
+            get { return Path.Combine(configDir, ProxyBackupFileName); }
+        }
+
+        private static void RefreshProxySettings()
+        {
+            try
+            {
+                InternetSetOption(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+                InternetSetOption(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+            }
+            catch { }
+        }
+
+        private static void ApplyProxyValues(RegistryKey key, Dictionary<string, object> values)
+        {
+            foreach (string name in ProxyValueNames)
+            {
+                object raw;
+                if (!values.TryGetValue(name, out raw) || raw == null)
+                {
+                    key.DeleteValue(name, false);
+                    continue;
+                }
+                if (raw is int || raw is long || raw is short || raw is byte)
+                    key.SetValue(name, Convert.ToInt32(raw), RegistryValueKind.DWord);
+                else if (raw is bool)
+                    key.SetValue(name, ((bool)raw) ? 1 : 0, RegistryValueKind.DWord);
+                else
+                    key.SetValue(name, Convert.ToString(raw), RegistryValueKind.String);
+            }
+        }
+
+        /// Восстанавливает ProxyEnable/ProxyServer/ProxyOverride из файла-резерва.
+        /// Возвращает null, если резерва нет; иначе "ok" или текст ошибки.
+        /// Статический метод: вызывается и из обработчиков аварийного выхода.
+        internal static string TryRestoreProxyBackup(string backupPath)
+        {
+            if (string.IsNullOrEmpty(backupPath) || !File.Exists(backupPath))
+                return null;
+            try
+            {
+                JavaScriptSerializer serializer = new JavaScriptSerializer();
+                Dictionary<string, object> values = serializer.Deserialize<Dictionary<string, object>>(
+                    File.ReadAllText(backupPath, Encoding.UTF8));
+                if (values == null)
+                    values = new Dictionary<string, object>();
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(ProxyKeyPath, true))
+                {
+                    if (key == null)
+                        return "нет доступа к реестру";
+                    ApplyProxyValues(key, values);
+                }
+                RefreshProxySettings();
+                try { File.Delete(backupPath); } catch { }
+                return "ok";
+            }
+            catch (Exception e)
+            {
+                return e.Message;
+            }
+        }
+
+        private void SaveProxyBackup(RegistryKey key)
+        {
+            // Резерв пишем один раз: там должны остаться значения, которые были
+            // ДО первого включения нашего прокси, даже если прокси включали повторно.
+            if (File.Exists(ProxyBackupPath))
+                return;
+            Dictionary<string, object> backup = new Dictionary<string, object>();
+            foreach (string name in ProxyValueNames)
+                backup[name] = key.GetValue(name);
+            JavaScriptSerializer serializer = new JavaScriptSerializer();
+            Directory.CreateDirectory(configDir);
+            if (!Program.WriteTextSafe(ProxyBackupPath, serializer.Serialize(backup)))
+                Log("Не удалось сохранить резерв системного прокси: " + ProxyBackupPath);
+        }
 
         private void EnableSystemProxy()
         {
@@ -1485,19 +1703,16 @@ namespace BunnySwitch
                 return;
             try
             {
-                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
-                    @"Software\Microsoft\Windows\CurrentVersion\Internet Settings", true))
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(ProxyKeyPath, true))
                 {
                     if (key == null)
                         return;
-                    savedProxyEnable = key.GetValue("ProxyEnable");
-                    savedProxyServer = key.GetValue("ProxyServer");
+                    SaveProxyBackup(key);
                     key.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
                     key.SetValue("ProxyServer", "127.0.0.1:" + port, RegistryValueKind.String);
                     key.SetValue("ProxyOverride", "<local>", RegistryValueKind.String);
                 }
-                InternetSetOption(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
-                InternetSetOption(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+                RefreshProxySettings();
                 systemProxyOn = true;
                 Log("Включён системный прокси 127.0.0.1:" + port);
             }
@@ -1509,25 +1724,14 @@ namespace BunnySwitch
 
         private void DisableSystemProxy()
         {
-            if (!systemProxyOn)
+            systemProxyOn = false;
+            string result = TryRestoreProxyBackup(ProxyBackupPath);
+            if (result == null)
                 return;
-            try
-            {
-                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
-                    @"Software\Microsoft\Windows\CurrentVersion\Internet Settings", true))
-                {
-                    if (key == null)
-                        return;
-                    key.SetValue("ProxyEnable", savedProxyEnable ?? 0, RegistryValueKind.DWord);
-                    if (savedProxyServer != null)
-                        key.SetValue("ProxyServer", savedProxyServer, RegistryValueKind.String);
-                }
-                InternetSetOption(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
-                InternetSetOption(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
-                systemProxyOn = false;
-                Log("Системный прокси отключён");
-            }
-            catch { }
+            if (result == "ok")
+                Log("Системный прокси восстановлен из резерва");
+            else
+                Log("Системный прокси не восстановлен: " + result);
         }
 
         private void SetTrayState(bool connected)
@@ -2118,10 +2322,7 @@ namespace BunnySwitch
                     timer.Stop();
                 DisableSystemProxy();
                 try { HttpGet("http://127.0.0.1:" + port + "/bunny-bridge-stop", 3000); } catch { }
-                foreach (Process process in Process.GetProcessesByName("ProxyBridge"))
-                {
-                    try { process.Kill(); } catch { }
-                }
+                StopOwnProxyBridge();
                 if (bridgeProcess != null && !bridgeProcess.HasExited)
                 {
                     try { bridgeProcess.Kill(); } catch { }

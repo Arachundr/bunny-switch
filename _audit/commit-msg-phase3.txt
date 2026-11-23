@@ -1,0 +1,14 @@
+Фаза 3 (К2): безопасный выход и системный прокси
+
+- ProxyBridge: запоминаем pid своего процесса (proxyProcess/proxyPid) и при
+  выходе завершаем только его, а не все ProxyBridge (чужой D:\Programs\agenty\ProxyBridge
+  и служба ProxyBridgeSvc больше не страдают). RestartProxyBridge тоже не убивает
+  чужой экземпляр, StartProxyBridge не плодит второй.
+- Системный прокси: перед включением сохраняем ProxyEnable, ProxyServer,
+  ProxyOverride в config\system_proxy_backup.json; восстанавливаем все три при
+  выходе и при старте (если резерв остался после падения). Резерв пишется только
+  один раз — исходные значения пользователя.
+- Аварийный выход: Application.ThreadException, AppDomain.UnhandledException и
+  ProcessExit вызывают best-effort восстановление прокси.
+- Тесты: _audit/test_phase3.py A (штатный выход, 15/15), B (падение и
+  восстановление при старте, 12/12), falsify_phase3.py (старый exe не проходит).

@@ -16,8 +16,8 @@
 ## Правила работы с тестовым экземпляром
 
 1. Живая установка сейчас запущена (`D:\Programs\BunnySwitch\dist\BunnySwitch.exe`, мост на 8899). Её не трогаем.
-2. **Не закрывать тестовый экземпляр через меню «Выход»**: `ExitApp()` в `BunnySwitch.cs:1909` безусловно вызывает `DisableSystemProxy()` и убивает **все** процессы `ProxyBridge` — то есть гасит живую установку.
-   Безопасно: `taskkill /F /IM BunnySwitch.exe` только для процесса из `BunnySwitch_test`, затем `http://127.0.0.1:8891/bunny-bridge-stop`.
+2. **Тестовый экземпляр теперь можно закрывать «Выходом»**: с фазы 3 `ExitApp()` завершает только свой `ProxyBridge` и возвращает системный прокси. (До фазы 3 выход убивал все процессы `ProxyBridge` — пункт оставлен как история.)
+   Безопасно и по-прежнему: `taskkill /F /IM BunnySwitch.exe` только для процесса из `BunnySwitch_test`, затем `http://127.0.0.1:8891/bunny-bridge-stop`.
 3. `BUNNY_NO_ELEVATE=1` не отменяет повышение прав (в логе `elevated=True, IL=High`) — ограничение будет разобрано в следующих фазах.
 
 ## Замечено при подготовке (для следующих фаз)
@@ -91,6 +91,52 @@
 через несколько секунд после его закрытия — самоподъём работает, пока GUI жив (это и
 есть штатный сценарий: GUI висит в трее). После теста живой процесс восстановлен вручную
 (`_audit\restore_proxybridge.py`).
+
+## Фаза 3 — безопасный выход и системный прокси (К2), выполнено 2026-11-23
+
+Проблема: выход убивал **все** процессы `ProxyBridge` (включая чужой
+`D:\Programs\agenty\ProxyBridge`) и не всегда возвращал прежний системный прокси —
+после «Выхода» могло пропасть всё соединение.
+
+Что сделано (`build\BunnySwitch.cs`):
+
+| Место | Изменение |
+|---|---|
+| поля формы | `proxyProcess` / `proxyPid` — только **наш** `ProxyBridge`, запущенный этой копией GUI |
+| `StartProxyBridge()` | запоминает pid запущенного процесса; если живой `ProxyBridge` уже есть (служба/другой экземпляр) — второй не запускает |
+| `StopOwnProxyBridge()` | завершает только процесс с нашим pid; чужие не трогает |
+| `RestartProxyBridge()` | вместо убийства всех `ProxyBridge` останавливает только наш; чужой — пишет в лог и не трогает |
+| `ExitApp()` | `DisableSystemProxy()` → остановить свой `ProxyBridge` и `bridgeProcess`; служба `ProxyBridgeSvc` не останавливается |
+| `SaveProxyBackup()` | перед включением системного прокси сохраняет `ProxyEnable`, `ProxyServer`, `ProxyOverride` в `config\system_proxy_backup.json` (пишется один раз — только исходные значения) |
+| `DisableSystemProxy()` / `TryRestoreProxyBackup()` | восстанавливает все три значения из файла, обновляет настройки WinINet, удаляет резерв |
+| `InitializeAll()` | если резерв остался после падения — восстанавливает прокси при старте |
+| `Program.Main()` | best-effort `Application.ThreadException`, `AppDomain.UnhandledException`, `ProcessExit` → `RestoreProxyOnCrash()` |
+| попутно | `HideProxyBridgeWindow()` сворачивает окно только нашего процесса |
+
+Тестовые крючки (включаются только переменными окружения, для `_audit\test_phase3.py`):
+`BUNNY_FORCE_SYSTEM_PROXY=1` — включить системный прокси в тестовом стенде,
+`BUNNY_TEST_EXIT_MS=<мс>` — вызвать штатный `ExitApp()` через N мс.
+
+Сборка: `dist\python\python.exe _audit\build_exe.py` → `dist\BunnySwitch.new.exe`;
+стенд: `dist\python\python.exe _audit\deploy_phase2.py` (копирует new.exe в тестовый стенд).
+
+### Тесты фазы 3
+
+| Скрипт | Что проверяет | Результат |
+|---|---|---|
+| `_audit\test_phase3.py A` | штатный выход: прокси включён → выход → `ProxyEnable`/`ProxyServer`/`ProxyOverride` вернулись к исходным, резерв удалён, чужой `ProxyBridge` (pid 14828) жив | 15/15 |
+| `_audit\test_phase3.py B` | падение: прокси включён → GUI убит `taskkill /F` (резерв и `ProxyEnable=1` остались) → следующий старт восстанавливает прокси из резерва, резерв удалён, чужой `ProxyBridge` жив | 12/12 |
+| `_audit\falsify_phase3.py` | старый exe (`BunnySwitch.exe.bak-phase1`) с теми же флагами: системный прокси не включает и резерв не создаёт → тест фазы 3 на нём падает (`FALSIFIED`) | подтверждено |
+
+Перед тестами реальные значения прокси сохраняются и возвращаются в конце;
+фактическое состояние после прогона: `ProxyEnable=0`, `ProxyServer`/`ProxyOverride` отсутствуют.
+
+Запуск: `dist\python\python.exe -W ignore _audit\test_phase3.py` (или `... A` / `... B`).
+
+Ограничение: если `ProxyBridge.exe` после перезапуска GUI остался от прошлого
+процесса (pid потерян), GUI считает его чужим и не завершает при выходе — это
+сознательный выбор в пользу безопасности (лучше оставить живой `ProxyBridge`,
+чем убить чужой). Живой GUI при этом всё равно поднимает свой при необходимости.
 
 ## Побочная находка 2026-11-22: испорченный PATH в реестре (исправлено)
 
