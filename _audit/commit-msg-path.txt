@@ -1,0 +1,11 @@
+audit: PATH diagnostics + dotnet moved to C:\Program Files\dotnet
+
+- scan_env_all.py / test_explorer_env.py: prove that the literal %PATH% only
+  survives inside long-running processes started before the registry fix;
+  a process spawned by Explorer now gets the correct PATH
+- find_path_writer*.py: no program/script on the machine rewrites PATH with
+  %PATH%; one-off manual setx/reg from PowerShell was the original cause
+- move_dotnet.py: D:\dotnet -> C:\Program Files\dotnet, system PATH now
+  starts with the new folder, D:\dotnet removed from user PATH, junction kept
+- dotnet_*check/probe/verify: dotnet 10.0.404 SDK + 10.0.15 runtimes work
+  from the new location (backup of old PATH in path-before-dotnet-move.txt)

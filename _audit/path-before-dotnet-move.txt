@@ -1,0 +1,2 @@
+before HKLM: C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0;C:\Windows\System32\OpenSSH
+before HKCU: D:\dotnet;C:\Program Files\Git\cmd;C:\Program Files (x86)\ZeroTier\One;C:\Program Files\nodejs;D:\Programs\agenty\ProxyBridge;C:\Users\nelom\AppData\Local\hermes\bin;C:\Users\nelom\AppData\Local\Microsoft\WindowsApps;C:\Users\nelom\AppData\Roaming\npm
