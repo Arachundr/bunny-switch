@@ -47,7 +47,9 @@ DEFAULT_PROVIDERS = {
         "session_ttl": 600,
         "list_ttl": 900,
         "connect_timeout": 10,
-        "allow_ports": None,
+        # Релеи Censor отвечают 403 на CONNECT к любому порту, кроме 443.
+        # Без этого мост долбит их впустую и забивает лог.
+        "allow_ports": [443],
         "limits": "Общий бесплатный пул, релеи в РФ, выход ЕС, ~700 мс дозвон",
     },
 }

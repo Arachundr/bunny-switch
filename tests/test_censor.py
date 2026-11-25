@@ -144,6 +144,15 @@ class CensorProviderTest(unittest.TestCase):
         for secret in ("password", "username", "host", "port"):
             self.assertNotIn(secret, passport)
 
+    def test_default_config_allows_only_443(self):
+        # Релеи Censor отвечают 403 на CONNECT к любому порту, кроме 443.
+        cfg = providers.DEFAULT_PROVIDERS["censor"]
+        provider = providers.CensorProvider("censor", cfg, log=lambda m: None)
+        self.assertEqual(provider.allow_ports, [443])
+        self.assertTrue(providers.port_allowed(provider, 443))
+        self.assertFalse(providers.port_allowed(provider, 6443))
+        self.assertFalse(providers.port_allowed(provider, 80))
+
 
 class CensorRegistryTest(unittest.TestCase):
     def test_registry_builds_censor(self):
