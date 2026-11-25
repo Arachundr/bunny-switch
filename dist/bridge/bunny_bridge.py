@@ -23,6 +23,7 @@ import ssl
 import sys
 import threading
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -810,6 +811,10 @@ def handle_control(client, line):
             for pair in query.split("&"):
                 if pair.startswith("server="):
                     wanted = pair.split("=", 1)[1]
+        # GUI шлёт ключ через Uri.EscapeDataString, а двоеточие в "провайдер:сервер"
+        # превращается в %3A. Без раскодирования список серверов не находился
+        # и любое переключение на bunny:netherlands_free отвечало 400.
+        wanted = urllib.parse.unquote(wanted)
         if ":" in wanted:
             head, _, tail = wanted.partition(":")
             ok = switch_target(head, tail, reason="manual")

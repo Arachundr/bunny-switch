@@ -40,8 +40,18 @@ DEFAULT_PROVIDERS = {
         "key": "auto",
         "session_ttl": 180,
     },
+    "censor": {
+        "type": "censor",
+        "title": "Censor Tracker",
+        "enabled": True,
+        "session_ttl": 600,
+        "list_ttl": 900,
+        "connect_timeout": 10,
+        "allow_ports": None,
+        "limits": "Общий бесплатный пул, релеи в РФ, выход ЕС, ~700 мс дозвон",
+    },
 }
-DEFAULT_FAILOVER = ["bunny", "dp"]
+DEFAULT_FAILOVER = ["bunny", "dp", "browsec", "censor"]
 
 JSON_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
            "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
@@ -665,6 +675,216 @@ class BrowsecProvider(Provider):
         now = time.time()
         with self._lock:
             cached = self._cache.get(code)
+        if cached and now < cached[0]:
+            return dict(cached[1])
+        return None
+
+
+# ---------------------------------------------------------------- censor
+
+CENSOR_LIST_URLS = [
+    "https://cozyquokka.net/api/proxy-list/",
+]
+
+# Сколько секунд держим «релей не отвечает», прежде чем пробовать снова.
+CENSOR_FAIL_PAUSE = 15
+
+
+class CensorProvider(Provider):
+    """Censor Tracker: публичный список релеев, узлы — TLS-прокси без авторизации.
+
+    Расширение Censor Tracker ставить не нужно: список прокси публичный, его
+    получает и само расширение. Ответ — JSON-массив записей
+    {name, server, port, pingHost, pingPort, weight, active}; рабочими считаем
+    active == true и weight > 0.
+
+    Список кэшируется на list_ttl секунд (по умолчанию 900): API отдаёт его без
+    кэш-заголовков. Сессия кэшируется отдельно на каждое релево имя, поэтому
+    страница и её подзапросы идут через один и тот же узел.
+    """
+
+    type = "censor"
+    scheme = "https"
+    auth = "none"
+    source = "remote_json"
+    rotate = "per_session"
+
+    def __init__(self, name, config, install_id=None, log=None):
+        super().__init__(name, config, install_id, log)
+        cfg = self.config
+        urls = cfg.get("urls")
+        if isinstance(urls, str):
+            urls = [urls]
+        self.urls = [u.rstrip("/") for u in (urls or CENSOR_LIST_URLS)
+                     if isinstance(u, str) and u]
+        self.default_node = str(cfg.get("node") or "").strip()
+        try:
+            self.list_ttl = int(cfg.get("list_ttl") or 900)
+        except (TypeError, ValueError):
+            self.list_ttl = 900
+        if self.list_ttl <= 0:
+            self.list_ttl = 900
+        self._log = log or (lambda message: None)
+        self._lock = threading.Lock()
+        self._pool_lock = threading.Lock()   # single-flight для списка релеев
+        self._pool = {}                      # name -> (host, port)
+        self._pool_ts = 0.0
+        self._pool_error = None              # (until_ts, message)
+        self._cache = {}                     # name -> (expires_ts, session)
+
+    # -- список релеев
+    def servers(self):
+        """Имена рабочих релеев. Список грузится один раз и живёт list_ttl.
+
+        Сеть здесь — только при первом обращении (иначе GUI не смог бы
+        переключиться на провайдера, у которого ещё нет ни одной строки).
+        Ошибку не поднимаем: GUI показывает пустой список, а мост напишет
+        причину в лог.
+        """
+        self._ensure_pool()
+        with self._lock:
+            names = list(self._pool.keys())
+        return [(key, self._title(key)) for key in names]
+
+    @staticmethod
+    def _title(key):
+        return "CT · " + str(key)
+
+    def _ensure_pool(self):
+        now = time.time()
+        with self._lock:
+            if self._pool and now - self._pool_ts < self.list_ttl:
+                return
+            if self._pool_error and now < self._pool_error[0]:
+                return
+        try:
+            self._refresh_pool()
+        except Exception as e:
+            self._log(f"censor: список релеев недоступен: {type(e).__name__}: {e}")
+
+    def _refresh_pool(self):
+        with self._pool_lock:
+            now = time.time()
+            with self._lock:
+                if self._pool and now - self._pool_ts < self.list_ttl:
+                    return
+                if self._pool_error and now < self._pool_error[0]:
+                    raise ProviderError(self._pool_error[1])
+
+            last = "censor: no list urls"
+            for base in self.urls:
+                url = f"{base}/" if not base.endswith("/") else base
+                request = urllib.request.Request(url, headers={
+                    "User-Agent": JSON_UA,
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                    "Pragma": "no-cache",
+                })
+                try:
+                    with urllib.request.urlopen(request, timeout=JSON_TIMEOUT,
+                                                context=_SSL) as resp:
+                        data = json.loads(resp.read().decode("utf-8", "replace"))
+                except Exception as e:
+                    last = f"censor {base}: {type(e).__name__}"
+                    continue
+
+                pool = self._parse_pool(data)
+                if not pool:
+                    last = "censor: нет рабочих релеев"
+                    continue
+                with self._lock:
+                    self._pool = pool
+                    self._pool_ts = now
+                    self._pool_error = None
+                self._log(f"censor: релеев в пуле {len(pool)} ({base})")
+                return
+
+            with self._lock:
+                self._pool_error = (time.time() + CENSOR_FAIL_PAUSE, last)
+            raise ProviderError(last)
+
+    @staticmethod
+    def _parse_pool(data):
+        """JSON-массив записей -> {name: (host, port)} только для рабочих."""
+        if not isinstance(data, list):
+            return {}
+        pool = {}
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            if not item.get("active"):
+                continue
+            try:
+                weight = float(item.get("weight") or 0)
+            except (TypeError, ValueError):
+                continue
+            if weight <= 0:
+                continue
+            host = _pick(item, "server", "host")
+            port = _pick(item, "port")
+            if not host or not port:
+                continue
+            try:
+                port_int = int(port)
+            except (TypeError, ValueError):
+                continue
+            if not 0 < port_int < 65536:
+                continue
+            key = str(_pick(item, "name", "key") or f"{host}:{port_int}")
+            pool[key] = (str(host), port_int)
+        return pool
+
+    # -- сессии
+    def invalidate(self, key=None):
+        with self._lock:
+            if key is None:
+                self._cache.clear()
+            else:
+                self._cache.pop(str(key), None)
+
+    def _node(self, key):
+        name = str(key or self.default_node or "").strip()
+        with self._lock:
+            pool = dict(self._pool)
+        if not pool:
+            self._refresh_pool()
+            with self._lock:
+                pool = dict(self._pool)
+        if not pool:
+            raise ProviderError("censor: нет рабочих релеев")
+        if name and name in pool:
+            return name, pool[name]
+        # Пустой или неизвестный ключ — берём первый рабочий: так health-check
+        # моста не падает, пока пользователь не выбрал релей вручную.
+        first = next(iter(pool))
+        return first, pool[first]
+
+    def get(self, key=None, force=False):
+        now = time.time()
+        name, endpoint = self._node(key)
+        with self._lock:
+            cached = self._cache.get(name)
+        if cached and not force and now < cached[0]:
+            return dict(cached[1])
+
+        host, port = endpoint
+        session = {
+            "host": host,
+            "port": int(port),
+            "username": "",
+            "password": "",
+            "scheme": "https",
+            "expires_at": int((now + self.session_ttl) * 1000),
+            "source": f"censor:{name}",
+        }
+        with self._lock:
+            self._cache[name] = (now + self.session_ttl, session)
+        return dict(session)
+
+    def peek(self, key=None):
+        name = str(key or self.default_node or "").strip()
+        now = time.time()
+        with self._lock:
+            cached = self._cache.get(name)
         if cached and now < cached[0]:
             return dict(cached[1])
         return None
