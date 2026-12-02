@@ -5,7 +5,9 @@ __pycache__/
 *.bak*
 _tmp/
 logs/
+*.log
 *.exe
+dist/*.old
 
 # secrets / machine-specific runtime config — never commit
 config/install_id.txt
@@ -16,3 +18,7 @@ _backup-*/
 
 # local audit scratch (test copies live outside the repo)
 _audit/test-dist/
+
+# IDE / local caches
+.gradle/
+.idea/

@@ -119,6 +119,19 @@ class ControlApiTest(unittest.TestCase):
         _status, status_body = self.get("/bunny-bridge-status")
         self.assertEqual(json.loads(status_body)["server"], "netherlands_free")
 
+    def test_switch_encoded_provider_colon(self):
+        # GUI кодирует "bunny:netherlands_free" как "bunny%3Anetherlands_free"
+        # (Uri.EscapeDataString). Мост обязан раскодировать запрос.
+        status, body = self.get("/bunny-bridge-switch?server=bunny%3Anetherlands_free")
+        self.assertEqual(status, 200, body)
+        import json
+        data = json.loads(body)
+        self.assertTrue(data["ok"], body)
+        self.assertEqual(data["server"], "netherlands_free")
+        saved = _helpers.read_settings(self.settings_path)
+        self.assertEqual(saved["current_server"], "netherlands_free")
+        self.assertEqual(saved["provider"], "bunny")
+
     def test_switch_to_other_provider(self):
         # Browsec отдаёт статический список стран, сеть не нужна.
         status, body = self.get("/bunny-bridge-switch?server=de")

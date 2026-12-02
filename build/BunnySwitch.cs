@@ -39,7 +39,11 @@ namespace BunnySwitch
             }
 
             bool singleInstance;
-            using (Mutex instanceLock = new Mutex(true, @"Global\BunnySwitch.SingleInstance", out singleInstance))
+            // Тестовый экземпляр живёт рядом с боевым: свой мьютекс, свой порт.
+            string mutexName = Environment.GetEnvironmentVariable("BUNNY_TEST_INSTANCE") == "1"
+                ? @"Global\BunnySwitch.SingleInstance.Test"
+                : @"Global\BunnySwitch.SingleInstance";
+            using (Mutex instanceLock = new Mutex(true, mutexName, out singleInstance))
             {
                 if (!singleInstance)
                 {
@@ -80,7 +84,7 @@ namespace BunnySwitch
 
         // ------------------------------------------------------------ single instance
 
-        private const string WindowTitle = "BunnySwitch — бесплатный интернет через Bunny VPN";
+        private const string WindowTitle = "BunnySwitch — интернет без волков";
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr FindWindow(string className, string windowName);
@@ -304,6 +308,604 @@ namespace BunnySwitch
         }
     }
 
+    /// <summary>Цвета, радиусы и хелперы новой темы (Фаза 11).
+    /// Всё в логических пикселях 96 dpi; масштаб применяется через UiScale.</summary>
+    internal static class Theme
+    {
+        public static readonly Color Bg = Color.FromArgb(239, 243, 248);
+        public static readonly Color Sidebar = Color.FromArgb(19, 31, 53);
+        public static readonly Color Bar = Color.FromArgb(22, 35, 63);
+        public static readonly Color Card = Color.White;
+        public static readonly Color Border = Color.FromArgb(226, 233, 242);
+        public static readonly Color Text = Color.FromArgb(34, 49, 75);
+        public static readonly Color Muted = Color.FromArgb(107, 122, 141);
+        public static readonly Color OnDark = Color.FromArgb(199, 212, 230);
+        public static readonly Color OnDarkDim = Color.FromArgb(127, 144, 172);
+        public static readonly Color Accent = Color.FromArgb(245, 166, 35);
+        public static readonly Color Accent2 = Color.FromArgb(15, 118, 110);
+        public static readonly Color ChipBg = Color.FromArgb(230, 242, 241);
+        public static readonly Color Ok = Color.FromArgb(47, 168, 79);
+        public static readonly Color Warn = Color.FromArgb(225, 161, 0);
+        public static readonly Color Bad = Color.FromArgb(209, 67, 67);
+        public static readonly Color RowHover = Color.FromArgb(244, 248, 252);
+        public static readonly Color RowSel = Color.FromArgb(240, 247, 246);
+        public static readonly Color Tile = Color.FromArgb(27, 43, 69);
+        public static readonly Color TileHover = Color.FromArgb(34, 52, 82);
+
+        public static GraphicsPath Round(Rectangle r, int radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            int d = Math.Max(2, Math.Min(radius * 2, Math.Min(r.Width, r.Height)));
+            if (d <= 2)
+            {
+                path.AddRectangle(r);
+                return path;
+            }
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    /// <summary>Белая карточка со скруглением (или тёмная панель, если сменить цвета).</summary>
+    internal class BunnyCard : Panel
+    {
+        public float UiScale = 1f;
+        public Color FillColor = Theme.Card;
+        public Color LineColor = Theme.Border;
+        public int Radius = 14;
+
+        public BunnyCard()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Bg;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(BackColor);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = new Rectangle(0, 0, Math.Max(1, Width - 1), Math.Max(1, Height - 1));
+            using (GraphicsPath path = Theme.Round(r, (int)Math.Round(Radius * UiScale)))
+            {
+                using (SolidBrush fill = new SolidBrush(FillColor))
+                    e.Graphics.FillPath(fill, path);
+                using (Pen pen = new Pen(LineColor))
+                    e.Graphics.DrawPath(pen, path);
+            }
+        }
+    }
+
+    /// <summary>Кнопка-пилюля с hover/pressed/disabled и собственными цветами.</summary>
+    internal class BunnyButton : Button
+    {
+        public float UiScale = 1f;
+        public Color Fill = Color.White;
+        public Color FillHover = Color.FromArgb(244, 248, 252);
+        public Color FillPress = Color.FromArgb(232, 240, 248);
+        public Color TextColor = Theme.Text;
+        public Color LineColor = Theme.Border;
+        public Color Surface = Theme.Card;
+        public int Radius = 10;
+        private bool hover;
+        private bool press;
+
+        public BunnyButton()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            UseVisualStyleBackColor = false;
+            Cursor = Cursors.Hand;
+            TabStop = true;
+        }
+
+        public void MakeAccent()
+        {
+            Fill = Theme.Accent;
+            FillHover = Color.FromArgb(255, 181, 58);
+            FillPress = Color.FromArgb(226, 148, 20);
+            TextColor = Color.FromArgb(20, 33, 58);
+            LineColor = Theme.Accent;
+        }
+
+        public void MakeDark()
+        {
+            Fill = Color.FromArgb(34, 49, 78);
+            FillHover = Color.FromArgb(46, 65, 99);
+            FillPress = Color.FromArgb(28, 41, 66);
+            TextColor = Theme.OnDark;
+            LineColor = Color.FromArgb(51, 69, 106);
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            hover = true;
+            Invalidate();
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hover = false;
+            press = false;
+            Invalidate();
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            press = true;
+            Invalidate();
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            press = false;
+            Invalidate();
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            Invalidate();
+            base.OnEnabledChanged(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Surface);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            bool disabled = !Enabled;
+            Color fill = disabled ? Color.FromArgb(238, 242, 247)
+                : (press ? FillPress : (hover ? FillHover : Fill));
+            Color text = disabled ? Color.FromArgb(160, 170, 184) : TextColor;
+            Rectangle r = new Rectangle(0, 0, Math.Max(1, Width - 1), Math.Max(1, Height - 1));
+            using (GraphicsPath path = Theme.Round(r, (int)Math.Round(Radius * UiScale)))
+            {
+                using (SolidBrush brush = new SolidBrush(fill))
+                    g.FillPath(brush, path);
+                if (!disabled && LineColor != Surface)
+                {
+                    using (Pen pen = new Pen(LineColor))
+                        g.DrawPath(pen, path);
+                }
+            }
+            TextRenderer.DrawText(g, Text, Font, r, text,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            if (Focused && ShowFocusCues)
+            {
+                Rectangle focus = new Rectangle(S(3), S(3), Math.Max(1, Width - S(6)), Math.Max(1, Height - S(6)));
+                ControlPaint.DrawFocusRectangle(g, focus, text, fill);
+            }
+        }
+
+        private int S(int v)
+        {
+            return (int)Math.Round(v * UiScale);
+        }
+    }
+
+    /// <summary>Тёмная «таблетка» с цветной точкой — индикатор режима перехвата.
+    /// Своя отрисовка, чтобы не выглядеть светлой плашкой на тёмной панели.</summary>
+    internal class BunnyPill : Control
+    {
+        public float UiScale = 1f;
+        public Color Fill = Theme.Tile;
+        public Color DotColor = Theme.Muted;
+        public Color TextColor = Theme.OnDark;
+        private bool hover;
+
+        public BunnyPill()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Bar;
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            hover = true;
+            Invalidate();
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hover = false;
+            Invalidate();
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = new Rectangle(0, 0, Math.Max(1, Width - 1), Math.Max(1, Height - 1));
+            using (GraphicsPath path = Theme.Round(r, (int)Math.Round(10 * UiScale)))
+            using (SolidBrush brush = new SolidBrush(hover ? Theme.TileHover : Fill))
+                g.FillPath(brush, path);
+
+            int dot = Math.Max(6, (int)Math.Round(8 * UiScale));
+            int left = (int)Math.Round(16 * UiScale);
+            using (SolidBrush brush = new SolidBrush(DotColor))
+                g.FillEllipse(brush, left, (Height - dot) / 2, dot, dot);
+
+            int textLeft = left + dot + (int)Math.Round(8 * UiScale);
+            Rectangle textRect = new Rectangle(textLeft, 0,
+                Math.Max(1, Width - textLeft - (int)Math.Round(14 * UiScale)), Height);
+            TextRenderer.DrawText(g, Text, Font, textRect, TextColor,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.Left |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    /// <summary>Переключатель-пилюля. Наследник CheckBox: клавиатура, BM_CLICK
+    /// и клик по центру работают как у обычного флажка (нужно тестам).</summary>
+    internal class ToggleSwitch : CheckBox
+    {
+        public float UiScale = 1f;
+        public Color Surface = Theme.Card;
+        public Color TextColor = Theme.OnDark;
+        public Color TrackOn = Theme.Accent;
+        public Color TrackOff = Color.FromArgb(60, 78, 108);
+        public string SubText = "";
+        private bool hover;
+
+        public ToggleSwitch()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            AutoSize = false;
+            Cursor = Cursors.Hand;
+            BackColor = Theme.Sidebar;
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            hover = true;
+            Invalidate();
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hover = false;
+            Invalidate();
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Surface);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            int trackW = S(36);
+            int trackH = S(20);
+            int x = S(2);
+            int y = SubText.Length > 0 ? S(4) : (Height - trackH) / 2;
+            Rectangle track = new Rectangle(x, y, trackW, trackH);
+            Color trackColor = Checked ? TrackOn : (hover ? Color.FromArgb(72, 92, 124) : TrackOff);
+            using (GraphicsPath path = Theme.Round(track, trackH / 2))
+            using (SolidBrush brush = new SolidBrush(trackColor))
+                g.FillPath(brush, path);
+            int knob = trackH - S(4);
+            int knobX = Checked ? track.Right - knob - S(2) : track.X + S(2);
+            using (SolidBrush knobBrush = new SolidBrush(Checked ? Color.FromArgb(20, 33, 58) : Color.FromArgb(225, 233, 243)))
+                g.FillEllipse(knobBrush, knobX, track.Y + S(2), knob, knob);
+
+            int textX = trackW + S(12);
+            Rectangle textRect = new Rectangle(textX, 0, Math.Max(S(20), Width - textX), SubText.Length > 0 ? S(20) : Height);
+            TextRenderer.DrawText(g, Text, Font, textRect, TextColor,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            if (SubText.Length > 0)
+            {
+                using (Font subFont = new Font(Font.FontFamily, Font.Size * 0.86f, FontStyle.Regular, GraphicsUnit.Pixel))
+                {
+                    Rectangle subRect = new Rectangle(textX, S(22), Math.Max(S(20), Width - textX), Height - S(22));
+                    TextRenderer.DrawText(g, SubText, subFont, subRect, Theme.OnDarkDim,
+                        TextFormatFlags.Left | TextFormatFlags.Top |
+                        TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+                }
+            }
+        }
+
+        private int S(int v)
+        {
+            return (int)Math.Round(v * UiScale);
+        }
+    }
+
+    /// <summary>Строка списка серверов: индикатор, страна и чип «текущий».</summary>
+    internal class ServerRow : RadioButton
+    {
+        public float UiScale = 1f;
+        public bool IsCurrent;
+        private bool hover;
+
+        public ServerRow()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            AutoSize = false;
+            Cursor = Cursors.Hand;
+            BackColor = Theme.Card;
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            hover = true;
+            Invalidate();
+            base.OnMouseEnter(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            hover = false;
+            Invalidate();
+            base.OnMouseLeave(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.Card);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle row = new Rectangle(S(4), S(2), Math.Max(1, Width - S(8)), Math.Max(1, Height - S(4)));
+            bool isCurrent = IsCurrent || Checked;
+            Color rowColor = isCurrent ? Theme.RowSel : (hover ? Theme.RowHover : Theme.Card);
+            if (rowColor != Theme.Card)
+            {
+                using (GraphicsPath path = Theme.Round(row, S(8)))
+                using (SolidBrush fill = new SolidBrush(rowColor))
+                    g.FillPath(fill, path);
+            }
+
+            int cx = S(20);
+            int cy = Height / 2;
+            int r = S(8);
+            using (Pen ring = new Pen(isCurrent ? Theme.Accent2 : Color.FromArgb(203, 214, 229), S(2)))
+                g.DrawEllipse(ring, cx - r, cy - r, r * 2, r * 2);
+            if (isCurrent)
+                using (SolidBrush dot = new SolidBrush(Theme.Accent2))
+                    g.FillEllipse(dot, cx - S(4), cy - S(4), S(8), S(8));
+
+            int textX = S(42);
+            int chipW = isCurrent ? S(66) : 0;
+            Rectangle textRect = new Rectangle(textX, 0, Math.Max(S(20), Width - textX - chipW - S(16)), Height);
+            TextRenderer.DrawText(g, Text, Font, textRect, Theme.Text,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            if (isCurrent)
+            {
+                Rectangle chip = new Rectangle(Width - chipW - S(10), cy - S(9), chipW, S(18));
+                using (GraphicsPath path = Theme.Round(chip, S(6)))
+                using (SolidBrush fill = new SolidBrush(Theme.ChipBg))
+                    g.FillPath(fill, path);
+                TextRenderer.DrawText(g, "текущий", F(11), chip, Theme.Accent2,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
+        }
+
+        private Font F(float px)
+        {
+            return new Font("Segoe UI", px * UiScale, FontStyle.Regular, GraphicsUnit.Pixel);
+        }
+
+        private int S(int v)
+        {
+            return (int)Math.Round(v * UiScale);
+        }
+    }
+
+    /// <summary>Плитка метрики на тёмной панели: подпись + крупное значение.</summary>
+    internal class StatTile : Control
+    {
+        public float UiScale = 1f;
+        private string caption = "";
+        private string value = "—";
+
+        // Свойства, а не поля: каждая смена текста перерисовывает плитку.
+        // С обычным полем значение менялось, но Control не знал об этом
+        // и оставался на экране старым (задержка и сессия «зависали»).
+        public string Caption
+        {
+            get { return caption; }
+            set
+            {
+                if (caption == value)
+                    return;
+                caption = value ?? "";
+                Invalidate();
+            }
+        }
+
+        public string Value
+        {
+            get { return value; }
+            set
+            {
+                string text = value ?? "";
+                if (this.value == text)
+                    return;
+                this.value = text;
+                Invalidate();
+            }
+        }
+
+        public StatTile()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Sidebar;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.Sidebar);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = new Rectangle(0, 0, Math.Max(1, Width - 1), Math.Max(1, Height - 1));
+            using (GraphicsPath path = Theme.Round(r, (int)Math.Round(10 * UiScale)))
+            using (SolidBrush fill = new SolidBrush(Theme.Tile))
+                g.FillPath(fill, path);
+
+            Rectangle capRect = new Rectangle(S(12), S(10), Math.Max(1, Width - S(20)), S(14));
+            TextRenderer.DrawText(g, Caption, F(10, FontStyle.Regular), capRect, Color.FromArgb(143, 163, 191),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+            Rectangle valRect = new Rectangle(S(12), S(26), Math.Max(1, Width - S(20)), S(24));
+            TextRenderer.DrawText(g, Value, F(17, FontStyle.Bold), valRect, Color.White,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        private Font F(float px, FontStyle style)
+        {
+            return new Font("Segoe UI", px * UiScale, style, GraphicsUnit.Pixel);
+        }
+
+        private int S(int v)
+        {
+            return (int)Math.Round(v * UiScale);
+        }
+    }
+
+    /// <summary>Живой заяц в левой панели: моргает, шевелит ушами,
+    /// радуется связи и грустнеет, когда мост молчит.</summary>
+    internal class BunnyMascot : Control
+    {
+        public float UiScale = 1f;
+        public int Mood;            // 0 работа, 1 всё хорошо, 2 предупреждение, 3 беда
+        private int hopFrames;
+        private int blinkTimer;
+        private bool blinking;
+        private readonly Random rnd = new Random();
+
+        public BunnyMascot()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Sidebar;
+            blinkTimer = 8 + rnd.Next(10);
+        }
+
+        public void Hop()
+        {
+            hopFrames = 10;
+            Invalidate();
+        }
+
+        public void Tick()
+        {
+            if (hopFrames > 0)
+                hopFrames--;
+            if (blinking)
+            {
+                blinking = false;
+            }
+            else if (--blinkTimer <= 0)
+            {
+                blinking = true;
+                blinkTimer = 14 + rnd.Next(20);
+            }
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.Sidebar);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            float k = Math.Min(Width, Height) / 64f;
+            float hop = hopFrames > 0 ? (float)(Math.Sin((10 - hopFrames) * Math.PI / 10.0) * 7) : 0f;
+            g.TranslateTransform(0, -hop);
+            float droop = Mood >= 3 ? 6f : (Mood == 2 ? 3f : 0f);
+
+            using (SolidBrush fur = new SolidBrush(Color.FromArgb(255, 253, 247)))
+            using (SolidBrush inner = new SolidBrush(Color.FromArgb(250, 190, 200)))
+            using (SolidBrush dark = new SolidBrush(Color.FromArgb(34, 49, 75)))
+            using (Pen outline = new Pen(Color.FromArgb(226, 214, 196), Math.Max(1f, k)))
+            {
+                // Уши: при плохом настроении опускаются.
+                RectangleF earL = new RectangleF(13 * k, (1 + droop * 0.6f) * k, 12 * k, (28 - droop) * k);
+                RectangleF earR = new RectangleF(39 * k, (1 + droop * 0.6f) * k, 12 * k, (28 - droop) * k);
+                g.FillEllipse(fur, earL);
+                g.DrawEllipse(outline, earL);
+                g.FillEllipse(fur, earR);
+                g.DrawEllipse(outline, earR);
+                g.FillEllipse(inner, (16 + droop * 0.4f) * k, (5 + droop * 0.6f) * k, 6 * k, (19 - droop * 0.6f) * k);
+                g.FillEllipse(inner, (42 + droop * 0.4f) * k, (5 + droop * 0.6f) * k, 6 * k, (19 - droop * 0.6f) * k);
+
+                // Голова и морда.
+                RectangleF head = new RectangleF(9 * k, (21 + droop * 0.4f) * k, 46 * k, 40 * k);
+                g.FillEllipse(fur, head);
+                g.DrawEllipse(outline, head);
+
+                // Глаза (моргают) и брови-эмоции.
+                float eyeY = (38 + droop * 0.4f) * k;
+                if (blinking)
+                {
+                    using (Pen lid = new Pen(Color.FromArgb(34, 49, 75), 1.6f * k))
+                    {
+                        g.DrawLine(lid, 23 * k, eyeY + 2 * k, 29 * k, eyeY + 2 * k);
+                        g.DrawLine(lid, 36 * k, eyeY + 2 * k, 42 * k, eyeY + 2 * k);
+                    }
+                }
+                else
+                {
+                    g.FillEllipse(dark, 23 * k, eyeY, 5 * k, 5 * k);
+                    g.FillEllipse(dark, 36 * k, eyeY, 5 * k, 5 * k);
+                }
+
+                // Нос и усики.
+                g.FillEllipse(inner, 30 * k, (46 + droop * 0.3f) * k, 5 * k, 3.5f * k);
+                using (Pen whisker = new Pen(Color.FromArgb(150, 160, 175), Math.Max(1f, 0.8f * k)))
+                {
+                    g.DrawLine(whisker, 12 * k, 46 * k, 22 * k, 48 * k);
+                    g.DrawLine(whisker, 12 * k, 50 * k, 22 * k, 50 * k);
+                    g.DrawLine(whisker, 53 * k, 46 * k, 43 * k, 48 * k);
+                    g.DrawLine(whisker, 53 * k, 50 * k, 43 * k, 50 * k);
+                }
+                // Румянец.
+                using (SolidBrush blush = new SolidBrush(Color.FromArgb(60, 250, 190, 200)))
+                {
+                    g.FillEllipse(blush, 17 * k, 47 * k, 8 * k, 5 * k);
+                    g.FillEllipse(blush, 40 * k, 47 * k, 8 * k, 5 * k);
+                }
+            }
+
+            // Настроение: у хорошей связи над ухом «сигнал».
+            if (Mood == 1)
+            {
+                using (Pen wave = new Pen(Theme.Ok, Math.Max(1f, 1.4f * k)))
+                {
+                    g.DrawArc(wave, 47 * k, 2 * k, 9 * k, 9 * k, -60, 120);
+                    g.DrawArc(wave, 51 * k, 0, 11 * k, 13 * k, -60, 120);
+                }
+            }
+            else if (Mood == 3)
+            {
+                using (Font mark = new Font("Segoe UI", 12 * UiScale, FontStyle.Bold, GraphicsUnit.Pixel))
+                    g.DrawString("!", mark, Brushes.IndianRed, 50 * k, 8 * k);
+            }
+            g.ResetTransform();
+        }
+    }
+
     internal sealed class MainForm : Form
     {
         private const string AppName = "BunnySwitch";
@@ -324,13 +926,9 @@ namespace BunnySwitch
         private readonly Icon iconRed;
         private float scale = 1f;
 
-        // Масштабирование интерфейса (Фаза 8): базовые координаты и шрифты
-        // запоминаются один раз в логических пикселях 96 dpi, а ApplyScale()
-        // пересчитывает их под текущий DPI. Шрифты задаются в пикселях,
-        // поэтому текст и рамки масштабируются согласованно.
-        private readonly Dictionary<Control, Rectangle> baseBounds = new Dictionary<Control, Rectangle>();
-        private readonly Dictionary<Control, Font> baseFonts = new Dictionary<Control, Font>();
-        private Size baseClientSize = Size.Empty;
+        // Масштабирование интерфейса (Фаза 8): вёрстка хранится в логических
+        // пикселях 96 dpi, а LayoutAll()/ApplyScale() пересчитывают её под DPI.
+        private Size baseClientSize = new Size(940, 640);
 
         private readonly ToolTip tips = new ToolTip();
 
@@ -343,35 +941,67 @@ namespace BunnySwitch
         // чтобы проверить вёрстку на нетипичном DPI без смены настроек экрана.
         private bool testScale;
 
+        // --- Левая тёмная панель состояния --------------------------------
+        private readonly Panel pnlSide = new Panel();
+        private readonly Panel pnlMain = new Panel();
+        private readonly BunnyMascot mascot = new BunnyMascot();
+        private readonly Label lblBrand = new Label();
+        private readonly Label lblBrandSub = new Label();
+        private readonly Label lblSection = new Label();
         private readonly Label lblStatus = new Label();
+        private readonly Label lblQuip = new Label();
         private readonly Label lblServer = new Label();
-        private readonly Label lblLatency = new Label();
-        private readonly Label lblSession = new Label();
-        private readonly CheckBox chkAuto = new CheckBox();
-        private readonly CheckBox chkStartup = new CheckBox();
-        private readonly CheckBox chkBrowserCache = new CheckBox();
-        private readonly Button btnReconnect = new Button();
+        private readonly StatTile tileLatency = new StatTile();
+        private readonly StatTile tileSession = new StatTile();
+        private readonly ToggleSwitch chkAuto = new ToggleSwitch();
+        private readonly ToggleSwitch chkStartup = new ToggleSwitch();
+        private readonly ToggleSwitch chkBrowserCache = new ToggleSwitch();
+        private readonly BunnyButton btnProxyBridge = new BunnyButton();
+        private readonly Label lblVersion = new Label();
+
+        // --- Карточки -----------------------------------------------------
+        private readonly BunnyCard grpServers = new BunnyCard();
+        private readonly Label lblServersTitle = new Label();
+        private readonly ComboBox cmbProvider = new ComboBox();
         private readonly Panel pnlServers = new Panel();
-        private readonly List<RadioButton> serverRadios = new List<RadioButton>();
+        private readonly List<ServerRow> serverRadios = new List<ServerRow>();
         private readonly List<string> serverKeys = new List<string>();
         private string serverListSignature = "";
+        private string shownServer = "";
+
+        private readonly BunnyCard grpApps = new BunnyCard();
+        private readonly Label lblAppsTitle = new Label();
         private readonly ListBox lstApps = new ListBox();
-        private readonly Button btnAdd = new Button();
-        private readonly Button btnRemove = new Button();
-        private readonly Button btnApply = new Button();
-        private readonly Button btnLaunch = new Button();
+        private readonly BunnyButton btnAdd = new BunnyButton();
+        private readonly BunnyButton btnRemove = new BunnyButton();
+        private readonly BunnyButton btnApply = new BunnyButton();
+        private readonly BunnyButton btnLaunch = new BunnyButton();
+        private readonly Label lblHint = new Label();
+
+        private readonly BunnyCard grpLog = new BunnyCard();
+        private readonly Label lblLogTitle = new Label();
+        private readonly BunnyButton btnLogToggle = new BunnyButton();
+        private readonly BunnyButton btnLogCopy = new BunnyButton();
+        private readonly BunnyButton btnLogOpen = new BunnyButton();
         private readonly TextBox txtLog = new TextBox();
-        private readonly Button btnProxyBridge = new Button();
-        private readonly Button btnMinimize = new Button();
-        private readonly Label lblVersion = new Label();
-        private readonly GroupBox grpServers = new GroupBox();
-        private readonly ComboBox cmbProvider = new ComboBox();
-        private readonly Label lblProvider = new Label();
+
+        // --- Нижняя панель действий ---------------------------------------
+        private readonly BunnyCard pnlBar = new BunnyCard();
+        private readonly BunnyButton btnReconnect = new BunnyButton();
+        private readonly BunnyButton btnAutoSwitch = new BunnyButton();
+        private readonly BunnyButton btnMore = new BunnyButton();
+        private readonly BunnyPill pillProxyMode = new BunnyPill();
+
         private readonly List<string> providerKeys = new List<string>();
         private string currentProvider = "bunny";
         private bool updatingProviders;
-        private readonly GroupBox grpApps = new GroupBox();
-        private readonly GroupBox grpLog = new GroupBox();
+        private bool logOpen;
+        private Color statusColor = Theme.Muted;
+        private int lastMood = -1;
+        private readonly Random rnd = new Random();
+        private readonly HashSet<string> runningNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private int petCount;
+        private System.Windows.Forms.Timer uiTimer;
 
         private NotifyIcon tray;
         private System.Windows.Forms.Timer timer;
@@ -474,145 +1104,123 @@ namespace BunnySwitch
 
         private void BuildUi()
         {
-            Text = "BunnySwitch — бесплатный интернет через Bunny VPN";
-            ClientSize = new Size(640, 764);
+            Text = "BunnySwitch — интернет без волков";
+            ClientSize = baseClientSize;
+            MinimumSize = new Size(880, 600);
             StartPosition = FormStartPosition.CenterScreen;
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
             AutoSize = false;
             AutoScroll = false;
+            BackColor = Theme.Bg;
             Font = new Font("Segoe UI", 9f);
             AutoScaleMode = AutoScaleMode.None;
             Icon = iconBlue;
+            DoubleBuffered = true;
 
-            lblStatus.SetBounds(12, 10, 616, 30);
-            lblStatus.Font = new Font("Segoe UI", 14f, FontStyle.Bold);
+            // ---- левая тёмная панель состояния ---------------------------
+            pnlSide.BackColor = Theme.Sidebar;
+            pnlSide.Width = 260;
+            pnlSide.Paint += PaintSidebar;
+            Controls.Add(pnlSide);
+
+            mascot.Cursor = Cursors.Hand;
+            mascot.SetBounds(20, 14, 64, 64);
+            mascot.Click += delegate { PetTheBunny(); };
+            mascot.DoubleClick += delegate { FeedTheBunny(); };
+            pnlSide.Controls.Add(mascot);
+
+            lblBrand.SetBounds(94, 24, 156, 22);
+            lblBrand.Text = "BunnySwitch";
+            lblBrand.ForeColor = Color.White;
+            pnlSide.Controls.Add(lblBrand);
+
+            lblBrandSub.SetBounds(94, 48, 156, 18);
+            lblBrandSub.Text = "интернет без волков";
+            lblBrandSub.ForeColor = Theme.OnDarkDim;
+            pnlSide.Controls.Add(lblBrandSub);
+
+            lblSection.SetBounds(20, 106, 220, 16);
+            lblSection.Text = "СОСТОЯНИЕ";
+            lblSection.ForeColor = Color.FromArgb(95, 117, 149);
+            pnlSide.Controls.Add(lblSection);
+
+            lblStatus.SetBounds(36, 126, 208, 28);
             lblStatus.Text = "Запуск…";
-            lblStatus.ForeColor = Color.DimGray;
-            Controls.Add(lblStatus);
+            lblStatus.ForeColor = Color.White;
+            lblStatus.AutoEllipsis = true;
+            pnlSide.Controls.Add(lblStatus);
 
-            lblServer.SetBounds(12, 44, 616, 20);
+            lblQuip.SetBounds(20, 160, 220, 34);
+            lblQuip.Text = "Зайчик протирает уши после сна…";
+            lblQuip.ForeColor = Theme.OnDarkDim;
+            pnlSide.Controls.Add(lblQuip);
+
+            lblServer.SetBounds(20, 200, 220, 18);
             lblServer.Text = "Сервер: —";
-            Controls.Add(lblServer);
+            lblServer.ForeColor = Theme.OnDark;
+            lblServer.AutoEllipsis = true;
+            pnlSide.Controls.Add(lblServer);
 
-            lblLatency.SetBounds(12, 66, 300, 20);
-            lblLatency.Text = "Задержка: —";
-            Controls.Add(lblLatency);
+            tileLatency.Caption = "ЗАДЕРЖКА";
+            tileLatency.SetBounds(20, 226, 104, 60);
+            pnlSide.Controls.Add(tileLatency);
 
-            lblSession.SetBounds(330, 66, 298, 20);
-            lblSession.Text = "Сессия: —";
-            Controls.Add(lblSession);
+            tileSession.Caption = "СЕССИЯ";
+            tileSession.SetBounds(132, 226, 104, 60);
+            pnlSide.Controls.Add(tileSession);
 
-            chkAuto.SetBounds(12, 92, 250, 24);
             chkAuto.Text = "Автопереключение";
+            chkAuto.SetBounds(20, 298, 220, 40);
             chkAuto.Checked = true;
             chkAuto.CheckedChanged += OnAutoChanged;
-            Controls.Add(chkAuto);
+            chkAuto.Surface = Theme.Sidebar;
+            chkAuto.TextColor = Theme.OnDark;
+            pnlSide.Controls.Add(chkAuto);
 
-            chkStartup.SetBounds(270, 92, 220, 24);
             chkStartup.Text = "Запускать при входе";
+            chkStartup.SetBounds(20, 340, 220, 40);
             chkStartup.CheckedChanged += OnStartupChanged;
-            Controls.Add(chkStartup);
+            chkStartup.Surface = Theme.Sidebar;
+            chkStartup.TextColor = Theme.OnDark;
+            pnlSide.Controls.Add(chkStartup);
 
-            btnReconnect.SetBounds(500, 90, 128, 28);
-            btnReconnect.Text = "Переподключить";
-            btnReconnect.Click += OnReconnect;
-            Controls.Add(btnReconnect);
-
-            grpServers.SetBounds(12, 124, 616, 140);
-            grpServers.Text = "Серверы Bunny";
-            Controls.Add(grpServers);
-
-            lblProvider.SetBounds(14, 26, 80, 20);
-            lblProvider.Text = "Провайдер:";
-            grpServers.Controls.Add(lblProvider);
-
-            cmbProvider.SetBounds(96, 23, 320, 25);
-            cmbProvider.DropDownStyle = ComboBoxStyle.DropDownList;
-            cmbProvider.SelectedIndexChanged += OnProviderSelected;
-            grpServers.Controls.Add(cmbProvider);
-
-            pnlServers.SetBounds(12, 50, 592, 84);
-            pnlServers.AutoScroll = true;
-            pnlServers.BorderStyle = BorderStyle.None;
-            grpServers.Controls.Add(pnlServers);
-
-            grpApps.SetBounds(12, 272, 616, 176);
-            grpApps.Text = "Приложения через прокси";
-            Controls.Add(grpApps);
-
-            lstApps.SetBounds(14, 24, 430, 104);
-            lstApps.IntegralHeight = false;
-            grpApps.Controls.Add(lstApps);
-
-            btnAdd.SetBounds(454, 24, 148, 30);
-            btnAdd.Text = "Добавить программу…";
-            btnAdd.Click += OnAddApp;
-            grpApps.Controls.Add(btnAdd);
-
-            btnRemove.SetBounds(454, 60, 148, 30);
-            btnRemove.Text = "Удалить";
-            btnRemove.Click += OnRemoveApp;
-            grpApps.Controls.Add(btnRemove);
-
-            btnApply.SetBounds(454, 96, 148, 30);
-            btnApply.Text = "Применить";
-            btnApply.Click += OnApplyApps;
-            grpApps.Controls.Add(btnApply);
-
-            btnLaunch.SetBounds(454, 132, 148, 30);
-            btnLaunch.Text = "Запустить";
-            btnLaunch.Click += OnLaunchApp;
-            grpApps.Controls.Add(btnLaunch);
-
-            Label hint = new Label();
-            hint.SetBounds(14, 132, 430, 36);
-            hint.ForeColor = Color.DimGray;
-            hint.Text = ".exe — перехват по имени процесса; .py/.cmd/.bat — через переменные "
-                + "окружения (без перехвата). Кнопка «Запустить» работает для [env]-записей.";
-            grpApps.Controls.Add(hint);
-
-            grpLog.SetBounds(12, 456, 616, 164);
-            grpLog.Text = "Журнал";
-            Controls.Add(grpLog);
-
-            txtLog.SetBounds(14, 22, 588, 132);
-            txtLog.Multiline = true;
-            txtLog.ReadOnly = true;
-            txtLog.ScrollBars = ScrollBars.Vertical;
-            txtLog.BackColor = Color.White;
-            txtLog.Font = new Font("Consolas", 8.5f);
-            grpLog.Controls.Add(txtLog);
-
-            btnProxyBridge.SetBounds(12, 660, 200, 32);
-            btnProxyBridge.Text = "Открыть ProxyBridge";
-            btnProxyBridge.Click += OnOpenProxyBridge;
-            Controls.Add(btnProxyBridge);
-
-            // Браузерный резерв: разрешать чтение сессии из кэша браузера,
-            // когда API Bunny недоступен. Выключено — только API.
-            chkBrowserCache.SetBounds(12, 624, 616, 24);
-            chkBrowserCache.Text = "Браузерный резерв: читать сессию из кэша браузера, если API недоступен";
+            chkBrowserCache.Text = "Браузерный резерв";
+            chkBrowserCache.SubText = "сессия из кэша, если API недоступен";
+            chkBrowserCache.SetBounds(20, 382, 220, 54);
             chkBrowserCache.Checked = true;
             chkBrowserCache.CheckedChanged += OnBrowserCacheChanged;
-            Controls.Add(chkBrowserCache);
+            chkBrowserCache.Surface = Theme.Sidebar;
+            chkBrowserCache.TextColor = Theme.OnDark;
+            pnlSide.Controls.Add(chkBrowserCache);
 
-            btnMinimize.SetBounds(224, 660, 190, 32);
-            btnMinimize.Text = "Свернуть в трей";
-            btnMinimize.Click += delegate { HideToTray(); };
-            Controls.Add(btnMinimize);
+            btnProxyBridge.Text = "Открыть ProxyBridge";
+            btnProxyBridge.Surface = Theme.Sidebar;
+            btnProxyBridge.Fill = Theme.Sidebar;
+            btnProxyBridge.FillHover = Color.FromArgb(27, 43, 69);
+            btnProxyBridge.FillPress = Color.FromArgb(22, 35, 58);
+            btnProxyBridge.LineColor = Theme.Sidebar;
+            btnProxyBridge.TextColor = Theme.OnDark;
+            btnProxyBridge.Click += OnOpenProxyBridge;
+            pnlSide.Controls.Add(btnProxyBridge);
 
-            lblVersion.SetBounds(470, 666, 158, 20);
-            lblVersion.TextAlign = ContentAlignment.MiddleRight;
-            lblVersion.ForeColor = Color.Gray;
-            lblVersion.Text = "v3";
-            Controls.Add(lblVersion);
+            lblVersion.Text = "v3 · заяц на посту";
+            lblVersion.ForeColor = Color.FromArgb(90, 110, 140);
+            pnlSide.Controls.Add(lblVersion);
 
-            baseFonts[this] = new Font("Segoe UI", 9f);
-            baseFonts[lblStatus] = new Font("Segoe UI", 14f, FontStyle.Bold);
-            baseFonts[txtLog] = new Font("Consolas", 8.5f);
-            baseClientSize = ClientSize;
-            CaptureBase(this);
+            // ---- правая светлая область ---------------------------------
+            pnlMain.BackColor = Theme.Bg;
+            pnlMain.Resize += delegate { LayoutContent(); };
+            Controls.Add(pnlMain);
+
+            // Пересчёт всей геометрии при изменении размера окна.
+            Resize += delegate { LayoutAll(); };
+
+            BuildServersCard();
+            BuildAppsCard();
+            BuildLogCard();
+            BuildActionBar();
+
             ApplyScale();
 
             tips.AutoPopDelay = 12000;
@@ -624,6 +1232,164 @@ namespace BunnySwitch
             tips.SetToolTip(btnRemove, "Убрать выбранную программу из списка.");
             tips.SetToolTip(btnReconnect, "Переподключить мост к выбранному серверу.");
             tips.SetToolTip(chkBrowserCache, "Разрешить брать сессию из кэша браузера, если API Bunny недоступно.");
+
+            // Заячья жизнь: моргает, шевелит ушами и прыгает после «погладить».
+            uiTimer = new System.Windows.Forms.Timer();
+            uiTimer.Interval = 380;
+            uiTimer.Tick += delegate
+            {
+                if (!Visible || WindowState == FormWindowState.Minimized)
+                    return;
+                mascot.Tick();
+            };
+            uiTimer.Start();
+        }
+
+        private void BuildServersCard()
+        {
+            pnlMain.Controls.Add(grpServers);
+
+            lblServersTitle.Text = "Серверы";
+            lblServersTitle.ForeColor = Theme.Text;
+            lblServersTitle.BackColor = Theme.Card;
+            grpServers.Controls.Add(lblServersTitle);
+
+            cmbProvider.DropDownStyle = ComboBoxStyle.DropDownList;
+            cmbProvider.FlatStyle = FlatStyle.Flat;
+            cmbProvider.BackColor = Theme.Card;
+            cmbProvider.SelectedIndexChanged += OnProviderSelected;
+            grpServers.Controls.Add(cmbProvider);
+            tips.SetToolTip(cmbProvider, "Провайдер: Bunny VPN, Browsec, Censor Tracker и другие — список берётся у моста.");
+
+            pnlServers.BackColor = Theme.Card;
+            pnlServers.AutoScroll = true;
+            grpServers.Controls.Add(pnlServers);
+        }
+
+        private void BuildAppsCard()
+        {
+            pnlMain.Controls.Add(grpApps);
+
+            lblAppsTitle.Text = "Приложения через прокси";
+            lblAppsTitle.ForeColor = Theme.Text;
+            lblAppsTitle.BackColor = Theme.Card;
+            lblAppsTitle.AutoEllipsis = true;
+            grpApps.Controls.Add(lblAppsTitle);
+
+            lstApps.IntegralHeight = false;
+            lstApps.BorderStyle = BorderStyle.None;
+            lstApps.BackColor = Theme.Card;
+            lstApps.DrawMode = DrawMode.OwnerDrawFixed;
+            lstApps.ItemHeight = 40;
+            lstApps.DrawItem += DrawAppItem;
+            lstApps.SelectedIndexChanged += delegate { UpdateLaunchState(); };
+            lstApps.DoubleClick += delegate { OnLaunchApp(lstApps, EventArgs.Empty); };
+            grpApps.Controls.Add(lstApps);
+
+            btnAdd.Text = "Добавить программу…";
+            btnAdd.Click += OnAddApp;
+            grpApps.Controls.Add(btnAdd);
+
+            btnRemove.Text = "Удалить";
+            btnRemove.Click += OnRemoveApp;
+            grpApps.Controls.Add(btnRemove);
+
+            btnApply.Text = "Применить";
+            btnApply.Click += OnApplyApps;
+            grpApps.Controls.Add(btnApply);
+
+            btnLaunch.Text = "Запустить";
+            btnLaunch.Click += OnLaunchApp;
+            grpApps.Controls.Add(btnLaunch);
+
+            lblHint.ForeColor = Theme.Muted;
+            lblHint.BackColor = Theme.Card;
+            lblHint.Text = ".exe — перехват по имени процесса; .py/.cmd/.bat — через переменные "
+                + "окружения (без перехвата). «Запустить» — для записей [env].";
+            grpApps.Controls.Add(lblHint);
+        }
+
+        private void BuildLogCard()
+        {
+            pnlMain.Controls.Add(grpLog);
+
+            lblLogTitle.Text = "Журнал";
+            lblLogTitle.ForeColor = Theme.Text;
+            lblLogTitle.BackColor = Theme.Card;
+            grpLog.Controls.Add(lblLogTitle);
+
+            btnLogToggle.Text = "▾";
+            btnLogToggle.Click += delegate
+            {
+                logOpen = !logOpen;
+                SaveSettings();
+                LayoutContent();
+            };
+            grpLog.Controls.Add(btnLogToggle);
+
+            btnLogCopy.Text = "Копия";
+            btnLogCopy.Click += delegate
+            {
+                try
+                {
+                    if (txtLog.Text.Length > 0)
+                    {
+                        Clipboard.SetText(txtLog.Text);
+                        SetQuip("Журнал скопирован. Заяц поставил лапку.", 3000);
+                    }
+                }
+                catch { }
+            };
+            grpLog.Controls.Add(btnLogCopy);
+
+            btnLogOpen.Text = "Папка";
+            btnLogOpen.Click += delegate
+            {
+                try
+                {
+                    Directory.CreateDirectory(logsDir);
+                    Process.Start("explorer.exe", logsDir);
+                }
+                catch { }
+            };
+            grpLog.Controls.Add(btnLogOpen);
+
+            txtLog.Multiline = true;
+            txtLog.ReadOnly = true;
+            txtLog.ScrollBars = ScrollBars.Vertical;
+            txtLog.BorderStyle = BorderStyle.None;
+            txtLog.BackColor = Theme.Card;
+            txtLog.ForeColor = Color.FromArgb(51, 51, 68);
+            grpLog.Controls.Add(txtLog);
+        }
+
+        private void BuildActionBar()
+        {
+            pnlBar.FillColor = Theme.Bar;
+            pnlBar.LineColor = Theme.Bar;
+            pnlMain.Controls.Add(pnlBar);
+
+            btnReconnect.Text = "Переподключить";
+            btnReconnect.MakeAccent();
+            btnReconnect.Surface = Theme.Bar;
+            btnReconnect.Click += OnReconnect;
+            pnlBar.Controls.Add(btnReconnect);
+
+            btnAutoSwitch.Text = "Автопереключение";
+            btnAutoSwitch.MakeDark();
+            btnAutoSwitch.Surface = Theme.Bar;
+            btnAutoSwitch.Click += delegate { chkAuto.Checked = !chkAuto.Checked; };
+            pnlBar.Controls.Add(btnAutoSwitch);
+
+            btnMore.Text = "⋯";
+            btnMore.MakeDark();
+            btnMore.Surface = Theme.Bar;
+            btnMore.Click += ShowMoreMenu;
+            pnlBar.Controls.Add(btnMore);
+
+            pillProxyMode.Text = "Перехват не настроен";
+            pillProxyMode.TextColor = Theme.OnDark;
+            pnlBar.Controls.Add(pillProxyMode);
         }
 
         private int S(int value)
@@ -631,50 +1397,438 @@ namespace BunnySwitch
             return (int)Math.Round(value * scale);
         }
 
-        // Запоминает координаты в логических пикселях (96 dpi) до масштабирования.
-        private void CaptureBase(Control parent)
+        private Font F(float pixels, FontStyle style)
         {
-            foreach (Control control in parent.Controls)
-            {
-                baseBounds[control] = control.Bounds;
-                if (control.Controls.Count > 0)
-                    CaptureBase(control);
-            }
+            return new Font("Segoe UI", pixels * scale, style, GraphicsUnit.Pixel);
         }
 
-        private Font ScaledFont(Font design)
-        {
-            return new Font(design.FontFamily, design.SizeInPoints * 96f / 72f * scale,
-                design.Style, GraphicsUnit.Pixel);
-        }
-
-        // Пересчитывает геометрию и шрифты под текущий DPI.
+        // Пересчитывает шрифты, масштаб кастомной отрисовки и всю геометрию.
         private void ApplyScale()
         {
             SuspendLayout();
             try
             {
-                Font design;
-                if (baseFonts.TryGetValue(this, out design))
-                    Font = ScaledFont(design);
-                if (baseFonts.TryGetValue(lblStatus, out design))
-                    lblStatus.Font = ScaledFont(design);
-                if (baseFonts.TryGetValue(txtLog, out design))
-                    txtLog.Font = ScaledFont(design);
-
-                foreach (KeyValuePair<Control, Rectangle> pair in baseBounds)
-                {
-                    Rectangle b = pair.Value;
-                    pair.Key.SetBounds(S(b.X), S(b.Y), S(b.Width), S(b.Height));
-                }
-                for (int i = 0; i < serverRadios.Count; i++)
-                    serverRadios[i].SetBounds(0, S(2 + i * 26), S(556), S(24));
+                ApplyFonts();
                 if (!baseClientSize.IsEmpty)
                     ClientSize = new Size(S(baseClientSize.Width), S(baseClientSize.Height));
+                MinimumSize = new Size(S(880), S(600));
+                LayoutAll();
             }
             finally
             {
                 ResumeLayout(true);
+            }
+        }
+
+        private void ApplyFonts()
+        {
+            Font = F(13, FontStyle.Regular);
+            lblBrand.Font = F(15, FontStyle.Bold);
+            lblBrandSub.Font = F(10.5f, FontStyle.Regular);
+            lblSection.Font = F(10, FontStyle.Regular);
+            lblStatus.Font = F(20, FontStyle.Bold);
+            lblQuip.Font = F(10.5f, FontStyle.Regular);
+            lblServer.Font = F(11.5f, FontStyle.Regular);
+            lblVersion.Font = F(10, FontStyle.Regular);
+            lblServersTitle.Font = F(15, FontStyle.Bold);
+            lblAppsTitle.Font = F(15, FontStyle.Bold);
+            lblLogTitle.Font = F(15, FontStyle.Bold);
+            lblHint.Font = F(11.5f, FontStyle.Regular);
+            pillProxyMode.Font = F(11.5f, FontStyle.Regular);
+            cmbProvider.Font = F(12, FontStyle.Regular);
+            tileLatency.Font = F(11, FontStyle.Regular);
+            tileSession.Font = F(11, FontStyle.Regular);
+            chkAuto.Font = F(12.5f, FontStyle.Regular);
+            chkStartup.Font = F(12.5f, FontStyle.Regular);
+            chkBrowserCache.Font = F(12.5f, FontStyle.Regular);
+            btnProxyBridge.Font = F(12, FontStyle.Regular);
+            btnReconnect.Font = F(13, FontStyle.Regular);
+            btnAutoSwitch.Font = F(12, FontStyle.Regular);
+            btnMore.Font = F(15, FontStyle.Regular);
+            btnAdd.Font = F(12.5f, FontStyle.Regular);
+            btnRemove.Font = F(12.5f, FontStyle.Regular);
+            btnApply.Font = F(12.5f, FontStyle.Regular);
+            btnLaunch.Font = F(12.5f, FontStyle.Regular);
+            btnLogToggle.Font = F(12, FontStyle.Regular);
+            btnLogCopy.Font = F(11.5f, FontStyle.Regular);
+            btnLogOpen.Font = F(11.5f, FontStyle.Regular);
+            lstApps.Font = F(13, FontStyle.Regular);
+            txtLog.Font = new Font("Consolas", 11 * scale, FontStyle.Regular, GraphicsUnit.Pixel);
+
+            float ui = scale;
+            grpServers.UiScale = ui;
+            grpApps.UiScale = ui;
+            grpLog.UiScale = ui;
+            pnlBar.UiScale = ui;
+            tileLatency.UiScale = ui;
+            tileSession.UiScale = ui;
+            mascot.UiScale = ui;
+            btnAdd.UiScale = ui;
+            btnRemove.UiScale = ui;
+            btnApply.UiScale = ui;
+            btnLaunch.UiScale = ui;
+            btnReconnect.UiScale = ui;
+            btnAutoSwitch.UiScale = ui;
+            btnMore.UiScale = ui;
+            pillProxyMode.UiScale = ui;
+            btnProxyBridge.UiScale = ui;
+            btnLogToggle.UiScale = ui;
+            btnLogCopy.UiScale = ui;
+            btnLogOpen.UiScale = ui;
+            chkAuto.UiScale = ui;
+            chkStartup.UiScale = ui;
+            chkBrowserCache.UiScale = ui;
+            foreach (ServerRow row in serverRadios)
+                row.UiScale = ui;
+        }
+
+        private void LayoutAll()
+        {
+            int sideW = S(260);
+            pnlSide.SetBounds(0, 0, sideW, ClientSize.Height);
+            pnlMain.SetBounds(sideW, 0,
+                Math.Max(0, ClientSize.Width - sideW), Math.Max(0, ClientSize.Height));
+            LayoutSide();
+            LayoutContent();
+        }
+
+        private void LayoutSide()
+        {
+            if (pnlSide.Width != S(260))
+                pnlSide.Width = S(260);
+            int h = pnlSide.ClientSize.Height;
+            mascot.SetBounds(S(20), S(14), S(64), S(64));
+            lblBrand.SetBounds(S(94), S(24), S(156), S(22));
+            lblBrandSub.SetBounds(S(94), S(48), S(156), S(18));
+            lblSection.SetBounds(S(20), S(106), S(220), S(16));
+            lblStatus.SetBounds(S(36), S(126), S(208), S(28));
+            lblQuip.SetBounds(S(20), S(160), S(220), S(34));
+            lblServer.SetBounds(S(20), S(200), S(220), S(18));
+            tileLatency.SetBounds(S(20), S(226), S(104), S(60));
+            tileSession.SetBounds(S(132), S(226), S(104), S(60));
+            chkAuto.SetBounds(S(20), S(298), S(220), S(40));
+            chkStartup.SetBounds(S(20), S(340), S(220), S(40));
+            chkBrowserCache.SetBounds(S(20), S(382), S(220), S(54));
+            btnProxyBridge.SetBounds(S(20), h - S(76), S(220), S(24));
+            lblVersion.SetBounds(S(20), h - S(38), S(220), S(16));
+            pnlSide.Invalidate();
+        }
+
+        private void LayoutContent()
+        {
+            if (pnlMain.ClientSize.Width < S(400) || pnlMain.ClientSize.Height < S(300))
+                return;
+            int pad = S(24);
+            int left = pad;
+            int width = pnlMain.ClientSize.Width - pad * 2;
+            int barH = S(64);
+            int barTop = pnlMain.ClientSize.Height - S(12) - barH;
+            pnlBar.SetBounds(left, barTop, width, barH);
+
+            bool tight = pnlMain.ClientSize.Height < S(600);
+            bool showLog = logOpen && !tight;
+            int logH = showLog ? S(180) : S(52);
+            int logTop = barTop - S(16) - logH;
+            grpLog.SetBounds(left, logTop, width, logH);
+
+            int serversH = S(196);
+            grpServers.SetBounds(left, S(20), width, serversH);
+            int appsTop = S(20) + serversH + S(16);
+            int appsH = Math.Max(S(160), logTop - S(16) - appsTop);
+            grpApps.SetBounds(left, appsTop, width, appsH);
+
+            LayoutServersCard();
+            LayoutAppsCard();
+            LayoutLogCard(showLog);
+            LayoutBar();
+        }
+
+        private void LayoutServersCard()
+        {
+            int w = grpServers.ClientSize.Width;
+            lblServersTitle.SetBounds(S(20), S(14), S(200), S(26));
+            int comboW = Math.Min(S(220), Math.Max(S(120), w / 2));
+            cmbProvider.SetBounds(w - S(20) - comboW, S(14), comboW, S(30));
+            pnlServers.SetBounds(S(20), S(54),
+                Math.Max(S(60), w - S(40)),
+                Math.Max(S(40), grpServers.ClientSize.Height - S(62)));
+            int rowW = Math.Max(S(60), pnlServers.ClientSize.Width - S(2));
+            for (int i = 0; i < serverRadios.Count; i++)
+                serverRadios[i].SetBounds(0, S(2) + i * S(44), rowW, S(44));
+        }
+
+        private void LayoutAppsCard()
+        {
+            int w = grpApps.ClientSize.Width;
+            int h = grpApps.ClientSize.Height;
+            bool narrow = w < S(700);
+            lblAppsTitle.Text = narrow ? "Приложения" : "Приложения через прокси";
+            btnAdd.Text = narrow ? "Добавить…" : "Добавить программу…";
+
+            int btnH = S(32);
+            int y = S(14);
+            int gap = S(6);
+            // Сначала резервируем место под заголовок карточки — он не должен
+            // обрезаться даже в узком окне.
+            int titleW = TextRenderer.MeasureText(lblAppsTitle.Text, lblAppsTitle.Font).Width + S(10);
+            int right = w - S(20);
+            int spaceForButtons = right - (S(20) + titleW + S(12));
+            int launchW = S(90);
+            int applyW = S(98);
+            int removeW = S(76);
+            int addW = narrow ? S(112) : S(158);
+            int need = addW + removeW + applyW + launchW + gap * 3;
+            if (spaceForButtons > 0 && need > spaceForButtons)
+            {
+                double k = Math.Max(0.55, (double)spaceForButtons / need);
+                addW = Math.Max(S(72), (int)Math.Round(addW * k));
+                removeW = Math.Max(S(64), (int)Math.Round(removeW * k));
+                applyW = Math.Max(S(76), (int)Math.Round(applyW * k));
+                launchW = Math.Max(S(70), (int)Math.Round(launchW * k));
+                btnAdd.Text = "Добавить";
+            }
+            btnLaunch.SetBounds(right - launchW, y, launchW, btnH);
+            right -= launchW + gap;
+            btnApply.SetBounds(right - applyW, y, applyW, btnH);
+            right -= applyW + gap;
+            btnRemove.SetBounds(right - removeW, y, removeW, btnH);
+            right -= removeW + gap;
+            btnAdd.SetBounds(right - addW, y, addW, btnH);
+
+            lblAppsTitle.SetBounds(S(20), S(14), Math.Max(S(60), btnAdd.Left - S(32)), S(26));
+            int listTop = S(60);
+            int hintH = S(34);
+            // Показываем только целые строки: половинка строки снизу
+            // выглядит как обрезанный элемент.
+            int itemH = Math.Max(S(26), S(40));
+            int avail = Math.Max(itemH, h - listTop - hintH - S(8));
+            int rows = Math.Max(1, avail / itemH);
+            lstApps.SetBounds(S(20), listTop, Math.Max(S(80), w - S(40)), rows * itemH);
+            lstApps.ItemHeight = itemH;
+            lblHint.SetBounds(S(20), h - hintH - S(8), Math.Max(S(80), w - S(40)), hintH);
+        }
+
+        private void LayoutLogCard(bool showLog)
+        {
+            int w = grpLog.ClientSize.Width;
+            int h = grpLog.ClientSize.Height;
+            lblLogTitle.SetBounds(S(20), S(13), S(160), S(26));
+            int btnH = S(24);
+            int y = S(14);
+            int right = w - S(16);
+            btnLogToggle.Text = showLog ? "▾" : "▸";
+            btnLogToggle.SetBounds(right - S(26), y, S(26), btnH);
+            right -= S(26) + S(6);
+            btnLogOpen.SetBounds(right - S(58), y, S(58), btnH);
+            right -= S(58) + S(6);
+            btnLogCopy.SetBounds(right - S(58), y, S(58), btnH);
+
+            txtLog.Visible = showLog;
+            txtLog.SetBounds(S(14), S(48), Math.Max(S(40), w - S(28)),
+                Math.Max(S(20), h - S(56)));
+        }
+
+        private void LayoutBar()
+        {
+            int w = pnlBar.ClientSize.Width;
+            int btnH = S(40);
+            int y = S(12);
+            btnReconnect.SetBounds(S(12), y, S(168), btnH);
+            btnAutoSwitch.SetBounds(S(190), y, S(176), btnH);
+            btnMore.SetBounds(S(376), y, S(40), btnH);
+            // Индикатор — компактная «таблетка» по размеру текста, прижатая вправо.
+            // Ширину считаем по самой длинной подписи, иначе при смене состояния
+            // текст начинает обрезаться.
+            int right = w - S(12);
+            int maxPill = Math.Max(S(120), right - S(426) - S(16));
+            int textW = 0;
+            string[] variants = { "Системный прокси", "ProxyBridge", "Не настроен" };
+            foreach (string variant in variants)
+                textW = Math.Max(textW, TextRenderer.MeasureText(variant, pillProxyMode.Font).Width);
+            int pillW = Math.Min(maxPill, Math.Max(S(120), S(34) + textW + S(12)));
+            pillProxyMode.SetBounds(right - pillW, y, pillW, btnH);
+        }
+
+        // Рисует точку состояния и разделители левой панели.
+        private void PaintSidebar(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            using (SolidBrush fill = new SolidBrush(Theme.Sidebar))
+                g.FillRectangle(fill, pnlSide.ClientRectangle);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (SolidBrush dot = new SolidBrush(statusColor))
+                g.FillEllipse(dot, S(20), S(136), S(9), S(9));
+            using (Pen line = new Pen(Color.FromArgb(36, 51, 78)))
+            {
+                int y = btnProxyBridge.Top - S(12);
+                g.DrawLine(line, S(20), y, pnlSide.ClientSize.Width - S(20), y);
+            }
+            // Заячьи следы в углу: тут явно кто-то пробегал.
+            using (SolidBrush paw = new SolidBrush(Color.FromArgb(28, 40, 62)))
+            {
+                g.FillEllipse(paw, S(214), pnlSide.ClientSize.Height - S(112), S(7), S(5));
+                g.FillEllipse(paw, S(226), pnlSide.ClientSize.Height - S(100), S(7), S(5));
+                g.FillEllipse(paw, S(206), pnlSide.ClientSize.Height - S(92), S(7), S(5));
+            }
+        }
+
+        // ------------------------------------------------------------ заяц
+
+        private static readonly string[] QuipsOk =
+        {
+            "Уши на макушке — связь в порядке.",
+            "Морковка хрустит, пакеты летят.",
+            "Зайчик доволен: трафик идёт.",
+            "Ни одного волка в трассировке.",
+            "Прыг-скок — и страница открылась."
+        };
+
+        private static readonly string[] QuipsWork =
+        {
+            "Зайчик принюхивается к серверу…",
+            "Ушами слышу: мост просыпается…",
+            "Лапки стучат по клавишам…",
+            "Заяц проверяет нору на прочность…"
+        };
+
+        private static readonly string[] QuipsBad =
+        {
+            "Зайчик прижал уши — мост молчит.",
+            "Волк на линии: связи нет.",
+            "Морковка завяла, ждём мост.",
+            "Заяц спрятался в норке и ждёт ответа."
+        };
+
+        private static readonly string[] QuipsPet =
+        {
+            "Заяц мурлычет. Да, зайцы умеют.",
+            "Уши встали торчком от удовольствия.",
+            "Ещё разочек — и заяц станет талисманом.",
+            "Заяц делает вид, что не рад. Врёт.",
+            "Поглаживание принято. Морковка в буфер обмена.",
+            "Заяц шевелит носом: «ещё!»",
+            "Хвостик дёрнулся. Это высшая заячья похвала.",
+            "Заяц записал тебя в друзья. Не отписывайся.",
+            "Усы распушились — признак хорошего настроения.",
+            "Заяц довольно топнул лапой.",
+            "Ты потратил 1 поглаживание. Осталось бесконечно.",
+            "Заяц смотрит с укором: мог бы и морковку принести."
+        };
+
+        private void SetQuip(string text, int restoreMs)
+        {
+            lblQuip.Text = text;
+            if (restoreMs <= 0)
+                return;
+            System.Windows.Forms.Timer restore = new System.Windows.Forms.Timer();
+            restore.Interval = restoreMs;
+            restore.Tick += delegate
+            {
+                restore.Stop();
+                restore.Dispose();
+                UpdateQuipForStatus();
+            };
+            restore.Start();
+        }
+
+        private void PetTheBunny()
+        {
+            petCount++;
+            if (petCount % 5 == 0)
+            {
+                mascot.Hop();
+                SetQuip("Прыг-скок! Заяц сделал сальто. Морковка за это не отвечает.", 4000);
+                Log("Зайца погладили " + petCount + " раз — он прыгает от радости.");
+            }
+            else
+            {
+                SetQuip(QuipsPet[rnd.Next(QuipsPet.Length)], 3500);
+                if (petCount == 1)
+                    Log("Зайца погладили. Он довольно шевелит ушами.");
+            }
+        }
+
+        private void FeedTheBunny()
+        {
+            mascot.Hop();
+            SetQuip("Хрум-хрум. Морковка съедена, уши благодарят.", 4000);
+            Log("Зайцу выдали морковку. Хрум.");
+        }
+
+        private void UpdateQuipForStatus()
+        {
+            string[] pool;
+            if (statusColor == Theme.Bad)
+                pool = QuipsBad;
+            else if (statusColor == Theme.Ok)
+                pool = QuipsOk;
+            else
+                pool = QuipsWork;
+            lblQuip.Text = pool[rnd.Next(pool.Length)];
+        }
+
+        private void UpdateLaunchState()
+        {
+            bool isEnv = false;
+            int index = lstApps.SelectedIndex;
+            if (index >= 0 && index < listKeys.Count)
+                isEnv = listKeys[index].StartsWith("env:", StringComparison.Ordinal);
+            if (btnLaunch.Enabled != isEnv)
+            {
+                btnLaunch.Enabled = isEnv;
+                tips.SetToolTip(btnLaunch, isEnv
+                    ? "Запустить выбранный скрипт через переменные окружения прокси."
+                    : "Доступно только для записей [env]: .py/.cmd/.bat.");
+            }
+        }
+
+        // Заячий стиль списка: чип [env] и зелёная точка, если программа запущена.
+        private void DrawAppItem(object sender, DrawItemEventArgs e)
+        {
+            if (e.Index < 0 || e.Index >= lstApps.Items.Count)
+                return;
+            Graphics g = e.Graphics;
+            bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+            Rectangle row = new Rectangle(S(4), e.Bounds.Y + S(2),
+                Math.Max(1, e.Bounds.Width - S(8)), e.Bounds.Height - S(4));
+            using (SolidBrush bg = new SolidBrush(selected ? Theme.RowSel : Theme.Card))
+                g.FillRectangle(bg, e.Bounds);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (selected)
+            {
+                using (GraphicsPath path = Theme.Round(row, S(8)))
+                using (SolidBrush fill = new SolidBrush(Theme.RowSel))
+                    g.FillPath(fill, path);
+            }
+
+            string key = e.Index < listKeys.Count ? listKeys[e.Index] : "";
+            bool isEnv = key.StartsWith("env:", StringComparison.Ordinal);
+            string name = Convert.ToString(lstApps.Items[e.Index]);
+            bool running = !isEnv && runningNames.Contains(name);
+
+            int x = S(14);
+            if (running)
+            {
+                using (SolidBrush dot = new SolidBrush(Theme.Ok))
+                    g.FillEllipse(dot, x, e.Bounds.Y + (e.Bounds.Height - S(6)) / 2, S(6), S(6));
+            }
+
+            Font font = F(13, FontStyle.Regular);
+            Rectangle textRect = new Rectangle(x + S(12), e.Bounds.Y, row.Width - S(40), e.Bounds.Height);
+            TextRenderer.DrawText(g, name, font, textRect, Theme.Text,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            if (isEnv)
+            {
+                int chipW = S(38);
+                int chipH = S(18);
+                Rectangle chip = new Rectangle(row.Right - chipW - S(10),
+                    e.Bounds.Y + (e.Bounds.Height - chipH) / 2, chipW, chipH);
+                using (GraphicsPath path = Theme.Round(chip, S(6)))
+                using (SolidBrush fill = new SolidBrush(Theme.ChipBg))
+                    g.FillPath(fill, path);
+                TextRenderer.DrawText(g, "[env]", font, chip, Theme.Accent2,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             }
         }
 
@@ -755,13 +1909,25 @@ namespace BunnySwitch
                 g.Clear(Color.Transparent);
                 using (SolidBrush brush = new SolidBrush(color))
                     g.FillEllipse(brush, 1, 1, 30, 30);
-                using (Font font = new Font("Segoe UI", 16f, FontStyle.Bold, GraphicsUnit.Pixel))
-                using (StringFormat format = new StringFormat())
+                // Белый заяц: уши, голова, глаза и нос.
+                using (SolidBrush fur = new SolidBrush(Color.White))
                 {
-                    format.Alignment = StringAlignment.Center;
-                    format.LineAlignment = StringAlignment.Center;
-                    g.DrawString("B", font, Brushes.White, new RectangleF(0, 0, 32, 32), format);
+                    g.FillEllipse(fur, 9, 4, 7, 15);
+                    g.FillEllipse(fur, 17, 4, 7, 15);
+                    g.FillEllipse(fur, 7, 11, 19, 17);
                 }
+                using (SolidBrush inner = new SolidBrush(Color.FromArgb(250, 195, 205)))
+                {
+                    g.FillEllipse(inner, 11, 7, 3, 9);
+                    g.FillEllipse(inner, 19, 7, 3, 9);
+                }
+                using (SolidBrush dark = new SolidBrush(Color.FromArgb(20, 33, 58)))
+                {
+                    g.FillEllipse(dark, 11, 18, 3, 3);
+                    g.FillEllipse(dark, 18, 18, 3, 3);
+                }
+                using (SolidBrush nose = new SolidBrush(Color.FromArgb(240, 150, 170)))
+                    g.FillEllipse(nose, 15, 23, 3, 2);
             }
             return Icon.FromHandle(bmp.GetHicon());
         }
@@ -853,6 +2019,11 @@ namespace BunnySwitch
 
             if (settings.TryGetValue("close_action", out value) && value != null)
                 closeAction = Convert.ToString(value);
+            if (settings.TryGetValue("log_open", out value) && value != null)
+            {
+                try { logOpen = Convert.ToBoolean(value); }
+                catch { logOpen = false; }
+            }
             if (settings.TryGetValue("first_run_done", out value) && value != null)
             {
                 try { firstRunDone = Convert.ToBoolean(value); }
@@ -861,6 +2032,7 @@ namespace BunnySwitch
 
             if (droppedBridgeApps)
                 SaveSettings();
+            LayoutContent();
         }
 
         private void SaveSettings()
@@ -902,6 +2074,7 @@ namespace BunnySwitch
                 target["allow_browser_cache"] = chkBrowserCache.Checked;
                 target["close_action"] = closeAction;
                 target["first_run_done"] = firstRunDone;
+                target["log_open"] = logOpen;
 
                 string tmp = settingsPath + ".tmp";
                 try
@@ -952,10 +2125,11 @@ namespace BunnySwitch
             }
             foreach (EnvApp app in envApps)
             {
-                lstApps.Items.Add(app.Name + "   [env]");
+                lstApps.Items.Add(app.Name);
                 listKeys.Add("env:" + app.Name);
             }
             lstApps.EndUpdate();
+            UpdateLaunchState();
         }
 
         // ------------------------------------------------------------ startup
@@ -986,19 +2160,19 @@ namespace BunnySwitch
                     + " grpServers=" + grpServers.Width + "x" + grpServers.Height
                     + " grpLog=" + grpLog.Width + "x" + grpLog.Height);
 
-                SetStatus("Подготовка…", Color.DimGray);
+                SetStatus("Подготовка…", Theme.Muted);
 
                 VerifyStartupState();
 
                 proxyDir = InstalledProxyDir();
                 if (proxyDir == null && !noProxyBridge)
                 {
-                    SetStatus("Установка ProxyBridge…", Color.DimGray);
+                    SetStatus("Установка ProxyBridge…", Theme.Muted);
                     proxyDir = InstallProxyBridge();
                 }
                 if (proxyDir == null && !noProxyBridge)
                 {
-                    SetStatus("ProxyBridge не найден", Color.Firebrick);
+                    SetStatus("ProxyBridge не найден", Theme.Bad);
                     Log("ProxyBridge не установлен и установить не удалось.");
                 }
                 else if (proxyDir != null && !noProxyBridge)
@@ -1009,11 +2183,11 @@ namespace BunnySwitch
 
                 if (!BridgePing())
                 {
-                    SetStatus("Запуск моста…", Color.DimGray);
+                    SetStatus("Запуск моста…", Theme.Muted);
                     StartBridge();
                     if (!WaitBridge(30))
                     {
-                        SetStatus("Мост не запустился", Color.Firebrick);
+                        SetStatus("Мост не запустился", Theme.Bad);
                         Log("Мост не ответил на 127.0.0.1:" + port);
                         Ui(delegate
                         {
@@ -1079,7 +2253,7 @@ namespace BunnySwitch
             }
             catch (Exception e)
             {
-                SetStatus("Ошибка запуска", Color.Firebrick);
+                SetStatus("Ошибка запуска", Theme.Bad);
                 Log("Ошибка инициализации: " + e);
             }
         }
@@ -1629,7 +2803,7 @@ namespace BunnySwitch
                     {
                         Ui(delegate
                         {
-                            SetStatus("Мост не отвечает", Color.Firebrick);
+                            SetStatus("Мост не отвечает", Theme.Bad);
                             SetTrayState(false);
                             if (shownErrors < 3)
                             {
@@ -1664,7 +2838,7 @@ namespace BunnySwitch
                 }
                 Ui(delegate
                 {
-                    SetStatus("Нужен ручной перезапуск", Color.Firebrick);
+                    SetStatus("Нужен ручной перезапуск", Theme.Bad);
                     SetTrayState(false);
                 });
                 return;
@@ -1674,7 +2848,7 @@ namespace BunnySwitch
             {
                 Ui(delegate
                 {
-                    SetStatus("Мост не отвечает", Color.Firebrick);
+                    SetStatus("Мост не отвечает", Theme.Bad);
                     SetTrayState(false);
                 });
                 return;
@@ -1687,7 +2861,7 @@ namespace BunnySwitch
             Ui(delegate
             {
                 SetStatus("Перезапуск моста (" + bridgeHealAttempts + "/" + HealMaxAttempts + ")…",
-                    Color.DarkOrange);
+                    Theme.Warn);
                 SetTrayState(false);
             });
 
@@ -1713,7 +2887,7 @@ namespace BunnySwitch
             Ui(delegate
             {
                 SetStatus("Мост не поднимается (" + bridgeHealAttempts + "/" + HealMaxAttempts + ")",
-                    Color.Firebrick);
+                    Theme.Bad);
             });
         }
 
@@ -1786,21 +2960,24 @@ namespace BunnySwitch
             object expiresRaw = data["expires_in"];
 
             if (!string.IsNullOrEmpty(lastError))
-                SetStatus("Проблема: " + Shorten(lastError, 70), Color.DarkOrange);
+                SetStatus("Проблема", Theme.Bad, lastError);
             else if (source == "browser")
-                SetStatus("Подключено (сессия из браузера)", Color.DarkOrange);
+                SetStatus("Подключено", Theme.Warn, "Сессия из кэша браузера — API Bunny недоступен.");
             else
-                SetStatus("Подключено", Color.ForestGreen);
+                SetStatus("Подключено", Theme.Ok, "Мост отвечает, трафик идёт.");
 
-            lblServer.Text = "Сервер: " + serverTitle
-                + (string.IsNullOrEmpty(host) ? "" : "  (" + host + ":" + portText + ")");
+            lblServer.Text = "Сервер: " + (string.IsNullOrEmpty(serverTitle) ? "—" : serverTitle);
+            tips.SetToolTip(lblServer, "Сервер: " + serverTitle
+                + (string.IsNullOrEmpty(host) ? "" : "\nАдрес: " + host + ":" + portText));
 
-            lblLatency.Text = "Задержка: " + (latencyRaw == null ? "—" : Convert.ToInt32(latencyRaw) + " мс");
+            tileLatency.Value = latencyRaw == null ? "—" : Convert.ToInt32(latencyRaw) + " мс";
+            tips.SetToolTip(tileLatency, "Задержка ответа моста (последний опрос).");
 
             int seconds = expiresRaw == null ? 0 : Convert.ToInt32(expiresRaw);
-            lblSession.Text = seconds > 0
-                ? "Сессия: " + (seconds / 60).ToString("00") + ":" + (seconds % 60).ToString("00")
-                : "Сессия: —";
+            tileSession.Value = seconds > 0
+                ? (seconds / 60).ToString("00") + ":" + (seconds % 60).ToString("00")
+                : "—";
+            tips.SetToolTip(tileSession, "Сколько ещё живёт текущая сессия Bunny.");
 
             updating = true;
             try
@@ -1815,13 +2992,14 @@ namespace BunnySwitch
             }
 
             bool anyApp = false;
+            runningNames.Clear();
             foreach (string app in apps)
             {
                 string name = Path.GetFileNameWithoutExtension(app);
                 if (!string.IsNullOrEmpty(name) && Process.GetProcessesByName(name).Length > 0)
                 {
+                    runningNames.Add(app);
                     anyApp = true;
-                    break;
                 }
             }
             int activeConns = data["active_conns"] == null ? 0 : Convert.ToInt32(data["active_conns"]);
@@ -1829,7 +3007,43 @@ namespace BunnySwitch
             bool connected = string.IsNullOrEmpty(lastError)
                 && (activeConns > 0 || (anyApp && activityAge >= 0 && activityAge <= 90));
             SetTrayState(connected);
+            UpdateProxyMode();
+            UpdateLaunchState();
+            lstApps.Invalidate();
+            btnAutoSwitch.Fill = autoSwitch ? Color.FromArgb(46, 65, 99) : Color.FromArgb(34, 49, 78);
+            btnAutoSwitch.Invalidate();
             shownErrors = 0;
+        }
+
+        /// <summary>Показывает, чем именно сейчас ходит трафик: перехват
+        /// ProxyBridge, системный прокси или ничего не настроено.</summary>
+        private void UpdateProxyMode()
+        {
+            string text;
+            Color color;
+            if (systemProxyOn)
+            {
+                text = "Системный прокси";
+                color = Theme.Warn;
+                tips.SetToolTip(pillProxyMode, "Трафик идёт через системный прокси 127.0.0.1:" + port + ".");
+            }
+            else if (!noProxyBridge && !string.IsNullOrEmpty(proxyDir))
+            {
+                text = "ProxyBridge";
+                color = Theme.Ok;
+                tips.SetToolTip(pillProxyMode, "Перехват включён: выбранные программы идут через ProxyBridge.");
+            }
+            else
+            {
+                text = "Не настроен";
+                color = Theme.Muted;
+                tips.SetToolTip(pillProxyMode, "Перехват и системный прокси не настроены — трафик идёт напрямую.");
+            }
+            pillProxyMode.Text = text;
+            pillProxyMode.DotColor = color;
+            if (pnlBar.Width > 0)
+                LayoutBar();
+            pillProxyMode.Invalidate();
         }
 
         [DllImport("wininet.dll", SetLastError = true)]
@@ -1969,7 +3183,9 @@ namespace BunnySwitch
                 if (tray != null)
                 {
                     tray.Icon = icon;
-                    tray.Text = connected ? "BunnySwitch — трафик идёт" : "BunnySwitch — нет трафика";
+                    tray.Text = connected
+                        ? "BunnySwitch — трафик идёт (заяц бдит)"
+                        : "BunnySwitch — трафик стоит, заяц грустит";
                 }
                 Icon = icon;
             }
@@ -1985,10 +3201,27 @@ namespace BunnySwitch
 
         private void SetStatus(string text, Color color)
         {
+            SetStatus(text, color, null);
+        }
+
+        private void SetStatus(string text, Color color, string detail)
+        {
             Ui(delegate
             {
                 lblStatus.Text = text;
                 lblStatus.ForeColor = color;
+                statusColor = color;
+                int mood = color == Theme.Bad ? 3 : (color == Theme.Warn ? 2 : (color == Theme.Ok ? 1 : 0));
+                mascot.Mood = mood;
+                if (mood != lastMood)
+                {
+                    lastMood = mood;
+                    UpdateQuipForStatus();
+                }
+                tips.SetToolTip(lblStatus, string.IsNullOrEmpty(detail) ? text : detail);
+                if (!reconnecting)
+                    btnReconnect.Text = color == Theme.Bad ? "Подключить" : "Переподключить";
+                pnlSide.Invalidate();
             });
         }
 
@@ -2058,14 +3291,19 @@ namespace BunnySwitch
 
             serverKeys.Clear();
             serverKeys.AddRange(keys);
+            bool scrollToCurrent = currentServer != shownServer;
+            shownServer = currentServer;
             for (int i = 0; i < serverRadios.Count && i < keys.Count; i++)
             {
                 bool current = keys[i] == currentServer;
-                string text = titles[i] + (current ? "  — текущий" : "");
-                if (serverRadios[i].Text != text)
-                    serverRadios[i].Text = text;
+                if (serverRadios[i].Text != titles[i])
+                    serverRadios[i].Text = titles[i];
+                if (serverRadios[i].IsCurrent != current)
+                    serverRadios[i].IsCurrent = current;
                 if (serverRadios[i].Checked != current)
                     serverRadios[i].Checked = current;
+                if (current && scrollToCurrent)
+                    pnlServers.ScrollControlIntoView(serverRadios[i]);
             }
         }
 
@@ -2083,14 +3321,25 @@ namespace BunnySwitch
 
                 for (int i = 0; i < keys.Count; i++)
                 {
-                    RadioButton radio = new RadioButton();
-                    radio.SetBounds(0, S(2 + i * 26), S(556), S(24));
-                    radio.Text = titles[i];
-                    radio.Tag = keys[i];
-                    radio.CheckedChanged += OnServerChecked;
-                    radio.Click += OnServerClick;
-                    pnlServers.Controls.Add(radio);
-                    serverRadios.Add(radio);
+                    ServerRow row = new ServerRow();
+                    row.UiScale = scale;
+                    row.SetBounds(0, S(2 + i * 44), S(556), S(44));
+                    row.Text = titles[i];
+                    row.Tag = keys[i];
+                    row.CheckedChanged += OnServerChecked;
+                    row.Click += OnServerClick;
+                    pnlServers.Controls.Add(row);
+                    serverRadios.Add(row);
+                }
+                if (keys.Count == 0)
+                {
+                    Label empty = new Label();
+                    empty.Text = "Мост ещё не ответил — список появится через пару секунд.";
+                    empty.ForeColor = Theme.Muted;
+                    empty.BackColor = Theme.Card;
+                    empty.Font = F(12, FontStyle.Regular);
+                    empty.SetBounds(0, S(8), Math.Max(S(60), pnlServers.ClientSize.Width - S(8)), S(40));
+                    pnlServers.Controls.Add(empty);
                 }
             }
             finally
@@ -2172,10 +3421,10 @@ namespace BunnySwitch
                     cmbProvider.SelectedIndex = index;
                 currentProvider = active;
                 string caption = active == "bunny" || cmbProvider.SelectedIndex < 0
-                    ? "Серверы Bunny"
+                    ? "Серверы"
                     : "Серверы — " + Convert.ToString(cmbProvider.Items[cmbProvider.SelectedIndex]);
-                if (grpServers.Text != caption)
-                    grpServers.Text = caption;
+                if (lblServersTitle.Text != caption)
+                    lblServersTitle.Text = caption;
             }
             finally
             {
@@ -2212,9 +3461,16 @@ namespace BunnySwitch
             }
         }
 
+        private bool reconnecting;
+
         private void OnReconnect(object sender, EventArgs e)
         {
+            if (reconnecting)
+                return;
             Log("Проверка соединения…");
+            reconnecting = true;
+            btnReconnect.Enabled = false;
+            btnReconnect.Text = "Переподключение…";
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
@@ -2225,6 +3481,15 @@ namespace BunnySwitch
                 catch (Exception ex)
                 {
                     Log("Ошибка проверки: " + ex.Message);
+                }
+                finally
+                {
+                    Ui(delegate
+                    {
+                        reconnecting = false;
+                        btnReconnect.Enabled = true;
+                        btnReconnect.Text = "Переподключить";
+                    });
                 }
             });
         }
@@ -2724,7 +3989,24 @@ namespace BunnySwitch
         {
             Hide();
             if (tray != null)
-                tray.ShowBalloonTip(1500, AppName, "Свёрнуто в трей. Трафик идёт через прокси.", ToolTipIcon.Info);
+                tray.ShowBalloonTip(1500, AppName,
+                    "Свёрнуто в трей. Заяц сидит у норы и стережёт трафик.", ToolTipIcon.Info);
+        }
+
+        private void ShowMoreMenu(object sender, EventArgs e)
+        {
+            try { Directory.CreateDirectory(logsDir); } catch { }
+            ContextMenuStrip menu = new ContextMenuStrip();
+            menu.Items.Add("Открыть папку логов", null,
+                delegate { try { Process.Start("explorer.exe", logsDir); } catch { } });
+            menu.Items.Add("Открыть ProxyBridge", null, delegate { StartProxyBridge(); });
+            menu.Items.Add("Свернуть в трей", null, delegate { HideToTray(); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Погладить зайца", null, delegate { PetTheBunny(); });
+            menu.Items.Add("Дать зайцу морковку", null, delegate { FeedTheBunny(); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Выход", null, delegate { ExitApp(); });
+            menu.Show(btnMore, new Point(0, btnMore.Height + S(2)));
         }
 
         private void ShowFromTray()
@@ -2776,31 +4058,42 @@ namespace BunnySwitch
                 dlg.MaximizeBox = false;
                 dlg.ShowInTaskbar = false;
                 dlg.Font = Font;
-                dlg.ClientSize = new Size(S(430), S(168));
+                dlg.ClientSize = new Size(S(452), S(196));
+                dlg.BackColor = Theme.Bg;
+
+                Label title = new Label();
+                title.SetBounds(S(18), S(16), S(416), S(26));
+                title.Text = "Зайчик спрашивает";
+                title.Font = F(15, FontStyle.Bold);
+                title.ForeColor = Theme.Text;
+                dlg.Controls.Add(title);
 
                 Label message = new Label();
-                message.SetBounds(S(14), S(14), S(402), S(52));
+                message.SetBounds(S(18), S(46), S(416), S(52));
                 message.Text = "Свернуть в трей (интернет продолжит работать) или закрыть программу?";
+                message.ForeColor = Theme.Text;
                 dlg.Controls.Add(message);
 
                 CheckBox rememberBox = new CheckBox();
-                rememberBox.SetBounds(S(14), S(70), S(402), S(24));
+                rememberBox.SetBounds(S(18), S(100), S(416), S(24));
                 rememberBox.Text = "Запомнить выбор и больше не спрашивать";
+                rememberBox.ForeColor = Theme.Muted;
                 dlg.Controls.Add(rememberBox);
 
-                Button trayButton = new Button();
-                trayButton.SetBounds(S(14), S(118), S(124), S(34));
+                BunnyButton trayButton = new BunnyButton();
+                trayButton.SetBounds(S(18), S(142), S(130), S(36));
                 trayButton.Text = "В трей";
+                trayButton.MakeAccent();
                 trayButton.DialogResult = DialogResult.OK;
                 dlg.Controls.Add(trayButton);
 
-                Button exitButton = new Button();
-                exitButton.SetBounds(S(150), S(118), S(124), S(34));
+                BunnyButton exitButton = new BunnyButton();
+                exitButton.SetBounds(S(160), S(142), S(130), S(36));
                 exitButton.Text = "Выйти";
                 dlg.Controls.Add(exitButton);
 
-                Button cancelButton = new Button();
-                cancelButton.SetBounds(S(286), S(118), S(130), S(34));
+                BunnyButton cancelButton = new BunnyButton();
+                cancelButton.SetBounds(S(302), S(142), S(132), S(36));
                 cancelButton.Text = "Отмена";
                 cancelButton.DialogResult = DialogResult.Cancel;
                 dlg.Controls.Add(cancelButton);

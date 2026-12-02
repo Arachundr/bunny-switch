@@ -3,7 +3,7 @@
 
 Runs the isolated test instance (D:\\Programs\\BunnySwitch_test, port 8891).
 Checks:
-  1) layout scales with DPI (BUNNY_TEST_UI_DPI 96 -> 640x764, 144 -> 960x1146);
+  1) layout scales with DPI (BUNNY_TEST_UI_DPI 96 -> 940x640, 144 -> 1410x960);
   2) first run (no first_run_done) shows the window, next run without --show goes to tray;
   3) X with close_action='' shows the tray/exit prompt; 'tray' hides silently; 'exit' quits;
   4) server list is built from /bunny-bridge-status (no hardcoded Bunny radios in source);
@@ -63,6 +63,7 @@ def start(exe_args=(), dpi=None, wait=3.0):
     env = dict(os.environ)
     env["BUNNY_NO_PROXYBRIDGE"] = "1"
     env["BUNNY_NO_ELEVATE"] = "1"
+    env["BUNNY_TEST_INSTANCE"] = "1"
     env["BUNNY_BRIDGE_PORT"] = str(PORT)
     if dpi is not None:
         env["BUNNY_TEST_UI_DPI"] = str(dpi)
@@ -141,7 +142,7 @@ def main():
         ok("100%: window shown", hwnd is not None)
         if hwnd:
             size = client_size(hwnd)
-            ok("100%: client 640x764", size == (640, 764), str(size))
+            ok("100%: client 940x640", size == (940, 640), str(size))
             user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
             time.sleep(0.5)
         stop(p)
@@ -151,7 +152,7 @@ def main():
         hwnd = wait_window(p.pid)
         if hwnd:
             size = client_size(hwnd)
-            ok("150%: client 960x1146", size == (960, 1146), str(size))
+            ok("150%: client 1410x960", size == (1410, 960), str(size))
         else:
             ok("150%: window shown", False)
         stop(p)
@@ -159,14 +160,21 @@ def main():
         # ---- 2. first run shows, later run hides ---------------------------
         cfg = dict(original)
         cfg.pop("first_run_done", None)
+        cfg.pop("close_action", None)  # иначе крестик закроется молча, без диалога
         write_settings(cfg)
         p = start(dpi=144)
         hwnd = wait_window(p.pid)
         ok("first run shows window without --show", hwnd is not None)
         if hwnd:
             user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)  # close_action "" -> prompt appears
-        time.sleep(0.6)
-        dialogs = [t for _, t, v in find_windows(p.pid) if v and t == "BunnySwitch"]
+        # Диалог создаётся не мгновенно: ждём его появления до 6 секунд.
+        dialogs = []
+        end = time.time() + 6.0
+        while time.time() < end:
+            dialogs = [t for _, t, v in find_windows(p.pid) if v and t == "BunnySwitch"]
+            if dialogs:
+                break
+            time.sleep(0.25)
         ok("X with no remembered choice shows tray/exit prompt", len(dialogs) >= 1)
         for h, t, v in find_windows(p.pid):
             if v and t == "BunnySwitch":

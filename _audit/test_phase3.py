@@ -165,6 +165,7 @@ def proxybridge_pids():
 def start_gui(extra_env=None):
     env = dict(os.environ)
     env["BUNNY_NO_ELEVATE"] = "1"
+    env["BUNNY_TEST_INSTANCE"] = "1"
     env["BUNNY_BRIDGE_PORT"] = str(PORT)
     env["BUNNY_FORCE_SYSTEM_PROXY"] = "1"
     env.pop("BUNNY_NO_PROXYBRIDGE", None)
@@ -273,6 +274,7 @@ def part_b(live_pids):
     pos = log_size()
     env = dict(os.environ)
     env["BUNNY_NO_ELEVATE"] = "1"
+    env["BUNNY_TEST_INSTANCE"] = "1"
     env["BUNNY_BRIDGE_PORT"] = str(PORT)
     env["BUNNY_NO_PROXYBRIDGE"] = "1"
     env.pop("BUNNY_FORCE_SYSTEM_PROXY", None)

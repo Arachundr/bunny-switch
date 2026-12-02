@@ -186,6 +186,7 @@ def start_gui(no_proxybridge):
     else:
         env.pop("BUNNY_NO_PROXYBRIDGE", None)
     env["BUNNY_NO_ELEVATE"] = "1"
+    env["BUNNY_TEST_INSTANCE"] = "1"
     env["BUNNY_BRIDGE_PORT"] = str(PORT)
     return subprocess.Popen([EXE, "--show"], cwd=ROOT, env=env)
 

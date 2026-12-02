@@ -1,0 +1,21 @@
+Провайдер Censor Tracker: выбор в GUI как у VPN
+
+Censor Tracker — браузерное расширение, но мост берёт его публичный список
+прокси напрямую: расширение и браузер не нужны.
+
+- providers.py: класс CensorProvider (тип censor). Ответ API — JSON-массив
+  (json_config ждёт объект и падал с "unexpected payload"), поэтому свой
+  разбор: фильтр active/weight, кэш списка на list_ttl, кэш сессии на каждое
+  релево имя, single-flight. Паспорт: scheme=https, auth=none,
+  rotate=per_session, allow_ports=None.
+- DEFAULT_PROVIDERS/DEFAULT_FAILOVER: censor добавлен в конфиг и в failover.
+- settings.example.json: блок censor.
+- bunny_bridge.py: без изменений в логике (провайдеры берутся из реестра).
+- BunnySwitch.cs: подсказка у списка провайдеров (одна строка).
+- tests/test_censor.py: 15 тестов без сети (массив, фильтры, битые записи,
+  кэш, peek/invalidate, паспорт, реестр, failover).
+- selftest.py censor: 4 релея, CONNECT 200 за ~700 мс.
+- README/PORTABLE-README: провайдеры и Censor Tracker.
+
+Проверено живьём: внешний IP 109.61.17.211 (FI), OpenRouter 200,
+rutracker 301, переключение релеев, health-check, failover на bunny.

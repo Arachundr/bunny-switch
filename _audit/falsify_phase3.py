@@ -34,6 +34,7 @@ shutil.copy2(OLD, EXE)
 
 env = dict(os.environ)
 env["BUNNY_NO_ELEVATE"] = "1"
+    env["BUNNY_TEST_INSTANCE"] = "1"
 env["BUNNY_BRIDGE_PORT"] = str(t3.PORT)
 env["BUNNY_NO_PROXYBRIDGE"] = "1"
 env["BUNNY_FORCE_SYSTEM_PROXY"] = "1"

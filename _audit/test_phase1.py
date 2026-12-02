@@ -166,6 +166,7 @@ def start_gui():
     env = dict(os.environ)
     env["BUNNY_NO_PROXYBRIDGE"] = "1"
     env["BUNNY_NO_ELEVATE"] = "1"
+    env["BUNNY_TEST_INSTANCE"] = "1"
     env["BUNNY_BRIDGE_PORT"] = str(PORT)
     return subprocess.Popen([EXE, "--show"], cwd=ROOT, env=env)
 
